@@ -144,7 +144,29 @@ pub async fn send_message(
         sentin8::shield::EvalTarget::new("sentin8:post:write"),
     )
     .await?;
-    let env_id = a.env_id();
+    // The TENANT IS THE MESSAGE'S, NOT THE CALLER'S.
+    //
+    // Every platform pusher - auth, sys, bff - drains a CROSS-TENANT outbox:
+    // it reads rows belonging to many orgs and sends each one with that row's
+    // env. The pusher authenticates as a platform workload whose own claims
+    // carry the SYSTEM env, so `a.env_id()` re-parented every notification
+    // into `00000000-…-0002`. The row was then in `post.inbox` under the
+    // system env while the customer's inbox query ran under their own env:
+    // delivered, and invisible. That is how a CIBA approval request could be
+    // pushed successfully and still never reach the device.
+    //
+    // The target env therefore travels in the BODY, not a header: the proxy
+    // strips every client-supplied `X-Sentin8-*` header and re-injects them
+    // from the TLS SNI (header_injector.rs), so `x-sentin8-env-id` can only
+    // ever name the host being addressed - never the tenant the caller is
+    // writing for.
+    //
+    // It is accepted ONLY from a certificate-authenticated platform workload
+    // that holds `sentin8:post:write` (verified above): that is the pusher
+    // identity, and it is already trusted to write to any tenant's inbox.
+    // A bearer/cookie caller stays confined to its own env regardless of what
+    // it asks for.
+    let env_id = resolve_message_env(&req, &a);
 
     // DBX : `stream_family` (the producer service identity) is derived
     // from the verified token - never caller-supplied. M2M `sub` is the DCR
@@ -195,6 +217,20 @@ pub async fn send_message(
     }))
 }
 
+/// Resolve the env a message belongs to.
+///
+/// A certificate-authenticated platform workload may direct a message at
+/// another tenant by setting `env_id` in the body - that is the pusher case
+/// (auth / sys / bff drain a cross-tenant outbox). Every other caller is
+/// confined to its own token's env: `env_id` in the body is ignored rather
+/// than honoured, so a bearer caller cannot write into someone else's inbox.
+fn resolve_message_env(req: &SendMessageRequest, a: &crate::auth::AuthContext) -> uuid::Uuid {
+    match (a.workload.as_ref(), req.env_id) {
+        (Some(_), Some(target)) => target,
+        _ => a.env_id(),
+    }
+}
+
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 /// Request body for sendmessage.
 pub struct SendMessageRequest {
@@ -214,6 +250,12 @@ pub struct SendMessageRequest {
     pub body: String,
     /// The body format.
     pub body_format: Option<String>,
+    /// Target tenant, for a cross-tenant platform pusher only.
+    ///
+    /// Ignored unless the caller is a certificate-authenticated platform
+    /// workload with `sentin8:post:write`; a bearer caller always writes to
+    /// its own env. See `resolve_message_env`.
+    pub env_id: Option<uuid::Uuid>,
     #[serde(default = "default_metadata")]
     /// The metadata.
     pub metadata: serde_json::Value,
