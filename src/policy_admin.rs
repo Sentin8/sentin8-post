@@ -196,7 +196,7 @@ pub async fn list_policy_sets(
         .iter()
         .map(|r| {
             PolicySetRow {
-                // id = the set name - the RFW row actions substitute {id}
+                // id = the set name - the SDUI row actions substitute {id}
                 // from this field ; without it every Delete/Enforce
                 // click POSTed `policy-sets//delete` (empty id → 404).
                 id: r.get::<String, _>("policy_set_name"),
@@ -327,7 +327,7 @@ pub async fn put_policy_set(
 
     // Size caps before any parse work - a multi-MB submit must
     // fail fast with 413, not with a truncated Shield parse error.
-    // The RFW renderer submits "" for untouched optional textareas - treat
+    // The SDUI renderer submits "" for untouched optional textareas - treat
     // it as absent (policy spec).
     let schema = normalize_schema(body.schema.as_deref());
     check_text_caps(&body.policies, schema)?;
@@ -1239,7 +1239,7 @@ pub async fn delete_attribute(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
-// ── RFW POST-alias row actions ( - Dash 28.14; renderer is POST-only,
+// ── SDUI POST-alias row actions ( - Dash 28.14; renderer is POST-only,
 // ) ─────────────────────────────────────────
 
 /// Shared body for the mode-flip aliases: `{"policy_set_name": "…", "enabled": bool}`.
@@ -1254,7 +1254,7 @@ pub struct PolicyModeBody {
 }
 
 /// Flip mode/enabled on a policy set and emit the hot-reload event. Used by
-/// the RFW row actions (enforce → `mode='enforced'`; shadow → `mode='shadow'`;
+/// the SDUI row actions (enforce → `mode='enforced'`; shadow → `mode='shadow'`;
 /// disable → `enabled=false`).
 async fn flip_policy_mode(
     State(state): State<AppState>,
@@ -1419,8 +1419,8 @@ pub async fn admin_disable_policy_set(
     flip_policy_mode(State(state), headers, Query(q), None, Some(false), body).await
 }
 
-// ── RFW renderer helpers ─────────────────────
-// The RFW renderer only supports POST and submits row
+// ── SDUI renderer helpers ─────────────────────
+// The SDUI renderer only supports POST and submits row
 // actions with an empty body, so the UI mutations get POST aliases whose
 // target is identified by the PATH. CLI callers keep the canonical verbs.
 
@@ -1431,7 +1431,7 @@ const MAX_POLICY_TEXT_BYTES: usize = 64 * 1024;
 const MAX_SCHEMA_TEXT_BYTES: usize = 64 * 1024;
 
 /// Normalize the optional Shield schema from a request body: an empty or
-/// whitespace-only string means "no schema" (the RFW form renderer submits
+/// whitespace-only string means "no schema" (the SDUI form renderer submits
 /// `""` for untouched optional textareas).
 fn normalize_schema(schema: Option<&str>) -> Option<&str> {
     schema.filter(|s| !s.trim().is_empty())
@@ -1465,7 +1465,7 @@ fn check_text_caps(policies: &str, schema: Option<&str>) -> Result<(), (StatusCo
 
 /// `POST /v1/admin/policy-sets` - create a tenant policy set (name in body).
 /// Reuses the local PUT core (validation + tenant origin + event + audit),
-/// then redirects the RFW renderer to the editor page.
+/// then redirects the SDUI renderer to the editor page.
 #[derive(Deserialize, utoipa::ToSchema)]
 /// The createpolicysetbody type.
 pub struct CreatePolicySetBody {
@@ -1545,7 +1545,7 @@ pub async fn create_policy_set(
     .into_response())
 }
 
-/// `POST /v1/admin/policy-sets/{name}/save` - PUT alias for the RFW renderer.
+/// `POST /v1/admin/policy-sets/{name}/save` - PUT alias for the SDUI renderer.
 /// Handle save policy set.
 #[utoipa::path(
     post,
@@ -1630,7 +1630,7 @@ pub async fn admin_path_action_policy_set(
 }
 
 /// `POST /v1/admin/relations/{id}/delete` - row-action alias.
-/// `id` is the colon-joined tuple the RFW list emits
+/// `id` is the colon-joined tuple the SDUI list emits
 /// (`subject_type:subject_id:relation:object_type:object_id`); parsed
 /// back-first (the last three segments are relation/object_type/object_id,
 /// the first is subject_type, the middle rest is subject_id - tolerant of
@@ -1682,7 +1682,7 @@ pub async fn admin_delete_relation_path(
 }
 
 /// `POST /v1/admin/attributes/{id}/delete` - row-action alias.
-/// `id` is `subject_id:attr_key` as emitted by the RFW list; splitn(2)
+/// `id` is `subject_id:attr_key` as emitted by the SDUI list; splitn(2)
 /// keeps any colons inside the attribute key.
 /// Handle admin delete attribute path.
 #[utoipa::path(

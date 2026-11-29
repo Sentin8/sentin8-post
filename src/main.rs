@@ -35,7 +35,7 @@ mod policy;
 mod policy_admin;
 mod policy_reloader;
 mod registration;
-mod rfw_aliases;
+mod sdui_aliases;
 mod server;
 
 use utoipa::OpenApi;

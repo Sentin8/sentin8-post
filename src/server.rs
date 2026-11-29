@@ -106,7 +106,7 @@ pub fn routes(
 ) -> axum::Router<crate::handlers::AppState> {
     router
         .route("/v1/health", get(handlers::health))
-        // ── Admin UI (RFW) ─────────────────────────────────────────────────
+        // ── Admin UI (SDUI) ─────────────────────────────────────────────────
         .route("/v1/admin/ui/{*page}", get(crate::admin_ui::get_admin_ui))
         .route("/v1/admin/{resource}", get(crate::admin_ui::get_admin_data))
         .route("/v1/messages", get(handlers::list_messages))
@@ -127,15 +127,15 @@ pub fn routes(
             "/v1/gateways/{id}",
             axum::routing::delete(handlers::delete_gateway),
         )
-        // POST alias for RFW row_action_post (renderer only supports POST)
+        // POST alias for SDUI row_action_post (renderer only supports POST)
         .route(
             "/v1/gateways/{id}/delete",
-            post(crate::rfw_aliases::gateway_delete),
+            post(crate::sdui_aliases::gateway_delete),
         )
         // POST alias for message replay
         .route(
             "/v1/messages/{id}/replay",
-            post(crate::rfw_aliases::message_replay),
+            post(crate::sdui_aliases::message_replay),
         )
         .route("/v1/gateways/test", post(handlers::test_gateway))
         // ── Policy-sets admin API ────────────────────────
@@ -153,7 +153,7 @@ pub fn routes(
             "/v1/admin/policy-sets/{name}/test",
             post(crate::policy_admin::test_policy_set),
         )
-        // RFW POST-alias row actions (Dash 28.14 - renderer is POST-only).
+        // SDUI POST-alias row actions (Dash 28.14 - renderer is POST-only).
         .route(
             "/v1/admin/policy-sets/enforce",
             post(crate::policy_admin::admin_enforce_policy_set),

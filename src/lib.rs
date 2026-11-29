@@ -7,7 +7,7 @@
 
 #![deny(missing_docs)]
 
-/// Admin UI (RFW) handlers.
+/// Admin UI (SDUI) handlers.
 pub mod admin_ui;
 /// Produce/consume authentication helpers.
 pub mod auth;
@@ -37,6 +37,6 @@ pub mod policy_admin;
 pub mod policy_reloader;
 /// Service self-registration declarations.
 pub mod registration;
-pub mod rfw_aliases;
+pub mod sdui_aliases;
 /// Axum router and server.
 pub mod server;
