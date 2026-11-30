@@ -277,9 +277,18 @@ async fn drain(
         // service itself (M2M token), not the original user. The
         // publisher_id_token is the relay's M2M token if available;
         // publisher_subject is the service name for audit.
+        //
+        // `env_id: None` produced into the RELAY's own (system) stream -
+        // `bus:{system}:notifications` - so the recipient's env stream never
+        // saw the event and no app ever received the live push: the CIBA
+        // approval request landed in Post's View inbox but the customer's
+        // app stayed silent until the next manual refresh. The notification
+        // belongs to the RECIPIENT's env: declare it (the consume twin
+        // `bus:{env_id}:notifications` is what the BFF's per-user session
+        // consumes).
         let produce_req = ProduceRequest {
             stream_family: "notifications".into(),
-            env_id: None,
+            env_id: Some(env_id),
             event_type: "sentin8:notification:received".into(),
             payload: notification_payload,
             correlation_id: None,

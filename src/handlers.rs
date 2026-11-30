@@ -113,6 +113,13 @@ pub struct MessageSummary {
     pub read: bool,
     /// The read at.
     pub read_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Producer metadata. ACTIONABLE notifications (the CIBA approval
+    /// request) carry their decision data here - the customer app renders
+    /// the approve panel straight from the LIST, without opening the
+    /// detail first. Omitting it made the request appear in the inbox as
+    /// an unread subject line the customer could not act on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
     /// created time.
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -332,7 +339,7 @@ pub async fn list_messages(
         let query_str = format!(
             r#"SELECT id, stream_family, message_type, category, priority,
                       recipient_user_id, recipient_email, subject, delivered,
-                      delivered_at, read_at, created_at
+                      delivered_at, read_at, metadata, created_at
                  FROM inbox
                 WHERE env_id = $1 AND recipient_user_id = $2{read_clause}
                 ORDER BY created_at DESC
@@ -349,7 +356,7 @@ pub async fn list_messages(
         let query_str = format!(
             r#"SELECT id, stream_family, message_type, category, priority,
                       recipient_user_id, recipient_email, subject, delivered,
-                      delivered_at, read_at, created_at
+                      delivered_at, read_at, metadata, created_at
                  FROM inbox
                 WHERE env_id = $1{read_clause}
                 ORDER BY created_at DESC
@@ -382,6 +389,7 @@ pub async fn list_messages(
                 .flatten()
                 .is_some(),
             read_at: r.try_get("read_at").ok().flatten(),
+            metadata: r.get("metadata"),
             created_at: r.get("created_at"),
         })
         .collect();
