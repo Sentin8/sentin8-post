@@ -4022,7 +4022,6 @@ dependencies = [
  "sentin8-outbox",
  "sentin8-registration",
  "sentin8-sdui",
- "sentin8-secrets 1.0.0",
  "sentin8-service-discovery",
  "sentin8-shell",
  "sentin8-shield",
@@ -4347,22 +4346,7 @@ dependencies = [
 [[package]]
 name = "sentin8-secrets"
 version = "1.0.0"
-dependencies = [
- "async-trait",
- "reqwest 0.12.28",
- "sentin8-m2m",
- "sentin8-middleware",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "sentin8-secrets"
-version = "1.0.0"
-source = "git+https://github.com/Sentin8/sentin8-secrets?tag=secrets-sdk-v1.0.1#de0714a81478d71676f64047585e799a98a5f51f"
+source = "git+https://github.com/Sentin8/sentin8-secrets?tag=secrets-sdk-v1.0.2#580c5b3563981b8b620398c56090ea13c8026b7e"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -4378,9 +4362,9 @@ dependencies = [
 [[package]]
 name = "sentin8-secrets-sdk"
 version = "1.0.0"
-source = "git+https://github.com/Sentin8/sentin8-secrets?tag=secrets-sdk-v1.0.1#de0714a81478d71676f64047585e799a98a5f51f"
+source = "git+https://github.com/Sentin8/sentin8-secrets?tag=secrets-sdk-v1.0.2#580c5b3563981b8b620398c56090ea13c8026b7e"
 dependencies = [
- "sentin8-secrets 1.0.0 (git+https://github.com/Sentin8/sentin8-secrets?tag=secrets-sdk-v1.0.1)",
+ "sentin8-secrets",
 ]
 
 [[package]]
