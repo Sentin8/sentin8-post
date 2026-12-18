@@ -11,7 +11,7 @@
 --   post.gateways    - configurable gateways at sys/org/env scope
 --   post.dlq         - dead-letter queue for exhausted retries
 --
--- Producers (Sentin8:Auth, Bank8:Ledger, Bank8:Payments, Sentin8:Sys, etc.) INSERT into post.inbox
+-- Producers (Sentin8:Auth, a ledger service, a payments service, Sentin8:Sys, etc.) INSERT into post.inbox
 -- in the same Sentin8:DB transaction as their domain change. Sentin8:Post's relay
 -- (a background task inside post) drains the inbox via
 -- LISTEN/NOTIFY, resolves the delivery channel, and dispatches.
