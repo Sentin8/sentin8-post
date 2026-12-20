@@ -173,7 +173,7 @@ pub async fn send_message(
     // identity, and it is already trusted to write to any tenant's inbox.
     // A bearer/cookie caller stays confined to its own env regardless of what
     // it asks for.
-    let env_id = resolve_message_env(&req, &a);
+    let env_id = resolve_message_env(&req, &headers, &a);
 
     // DBX : `stream_family` (the producer service identity) is derived
     // from the verified token - never caller-supplied. M2M `sub` is the DCR
@@ -227,15 +227,37 @@ pub async fn send_message(
 /// Resolve the env a message belongs to.
 ///
 /// A certificate-authenticated platform workload may direct a message at
-/// another tenant by setting `env_id` in the body - that is the pusher case
-/// (auth / sys / bff drain a cross-tenant outbox). Every other caller is
-/// confined to its own token's env: `env_id` in the body is ignored rather
-/// than honoured, so a bearer caller cannot write into someone else's inbox.
-fn resolve_message_env(req: &SendMessageRequest, a: &crate::auth::AuthContext) -> uuid::Uuid {
-    match (a.workload.as_ref(), req.env_id) {
-        (Some(_), Some(target)) => target,
-        _ => a.env_id(),
+/// another tenant, on either platform carrier:
+///
+/// * `env_id` in the body - the pusher case (auth / sys / bff drain a
+///   cross-tenant outbox);
+/// * `x-sentin8-target-env-id` - the platform tenancy contract every
+///   other service reads (`sentin8-bus/DESIGN.md` section 4.3): the
+///   tenant is data on the request and never derived from the Host.
+///
+/// Every other caller is confined to its own token's env: neither the
+/// body field nor the header widens a bearer caller, so it cannot write
+/// into someone else's inbox.
+fn resolve_message_env(
+    req: &SendMessageRequest,
+    headers: &HeaderMap,
+    a: &crate::auth::AuthContext,
+) -> uuid::Uuid {
+    if a.workload.is_some() {
+        if let Some(target) = headers
+            .get("x-sentin8-target-env-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        {
+            return target;
+        }
+        if let Some(target) = req.env_id {
+            return target;
+        }
     }
+    a.env_id()
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]

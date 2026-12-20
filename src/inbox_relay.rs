@@ -1293,7 +1293,9 @@ async fn deliver_push(
 
     let resp = client
         .post(format!("{base}/v1/deliver"))
-        .header("x-sentin8-env-id", env_id.to_string())
+        // The platform tenancy contract: push resolves the tenant from the
+        // request, not from the platform-plane Host mapping (the SYSTEM env).
+        .header("x-sentin8-target-env-id", env_id.to_string())
         .json(&serde_json::json!({
             "user_id": recipient_user_id.to_string(),
             "notification_id": inbox_id.to_string(),
@@ -1317,7 +1319,6 @@ async fn deliver_push(
         Err(format!("push deliver rejected: {status} {detail}"))
     }
 }
-
 
 #[cfg(test)]
 mod tests {
