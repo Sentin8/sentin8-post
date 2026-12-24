@@ -34,7 +34,7 @@ graph TD
         API["/v1/send · /v1/messages · /v1/dlq · /v1/gateways"]
         REL["inbox_relay<br/>LISTEN post_inbox_changed · batch 50 · 5s poll"]
         VIEW["view channel (always)"]
-        GW["gateway adapter seam (email: SMTP relay; rest: stub)"]
+        GW["provider adapters (email8/smtp_relay/twilio/sns/push)"]
         SEC["secret_ref resolution"]
         I[("post.inbox")]
         DL[("post.deliveries")]
@@ -85,7 +85,7 @@ graph TD
     subgraph DOMAIN["Delivery domain"]
         REL["inbox_relay (spawned)"]
         VIEW["view-channel insert"]
-        GWD["gateway adapter seam (SMTP relay / stub)"]
+        GWD["provider adapters (priority failover)"]
         SEC["secret_ref resolve"]
         EV["notification events (BusClient)"]
         PEV["policy events (outbox)"]
@@ -116,7 +116,7 @@ sequenceDiagram
     participant R as inbox_relay
     participant D as post.deliveries
     participant B as BusClient
-    participant G as Gateway (SMTP relay / stub)
+    participant G as Provider adapter (email8 / twilio / sns / push)
 
     P->>I: INSERT (same tx as domain change)<br/>stream_family = token sub
     Note over I: AFTER INSERT → pg_notify post_inbox_changed
@@ -179,6 +179,7 @@ erDiagram
         text provider
         jsonb config "secret_ref only"
         boolean is_enabled
+        int priority "lower first; failover order"
     }
     DLQ {
         uuid id PK
@@ -299,6 +300,68 @@ Emitted notification events:
   `audit_tx` fan-out. The BFF's SSE consumer filters on `user_id` and
   reads `unread_count`, so a device badge updates within one hop.
 
+## 4.1 Provider Adapters (per-channel routing)
+
+Each external channel resolves its enabled gateway rows, in priority order,
+and dispatches through a real provider adapter behind the `GatewayRow ->
+provider` seam (`src/providers.rs`, `src/providers_http.rs`).
+
+| Channel | Provider | Transport | Credential |
+|---|---|---|---|
+| `email` | `email8` | `POST {email8-mta}/v1/send` (M2M `post-email8` workload cert) | none - certificate |
+| `email` | `smtp_relay` | `POST {config.gateway_url}` | `secret_ref` (optional) |
+| `sms` | `twilio` | `POST /2010-04-01/Accounts/{sid}/Messages.json` (Basic auth) | `auth_token_ref` |
+| `sms` | `sns` | AWS SigV4 `Publish` (`PhoneNumber`) | `secret_key_ref` (optional `session_token_ref`) |
+| `push`, `web_push` | `sentin8:push` | `POST {push}/v1/deliver` (M2M `post-push` workload cert) | none - certificate |
+
+```mermaid
+flowchart TD
+    I["post.inbox row"] --> C{"external_channels(category, email, phone)"}
+    C -->|email| GE["routes_for_channel(env, 'email')<br/>env row(s) then platform rows, priority ASC"]
+    C -->|sms| GS["routes_for_channel(env, 'sms')"]
+    C -->|push / web_push| GP["routes_for_channel(env, 'push'|'web_push')"]
+    GE -->|"provider=email8"| E8["POST /v1/send<br/>M2M post-email8 cert"]
+    GE -->|"provider=smtp_relay"| SR["POST config.gateway_url"]
+    GS -->|"provider=twilio"| TW["Twilio Messages API<br/>auth_token_ref"]
+    GS -->|"provider=sns"| SNS["SNS Publish (SigV4)<br/>secret_key_ref"]
+    GP -->|"provider=sentin8:push"| PU["POST /v1/deliver<br/>M2M post-push cert"]
+    E8 & SR & TW & SNS & PU --> R{"ProviderError"}
+    R -->|"Retryable (429 / 5xx / transport)"| F{"more routes?"}
+    F -->|yes| NEXT["next route (failover)"]
+    F -->|no| CURVE["backoff curve -> retry"]
+    R -->|"Permanent (4xx)"| DLQ["post.dlq immediately"]
+    R -->|"Credential (secrets unavailable)"| CURVE
+```
+
+**Selection.** `routes_for_channel` reads the env's own enabled gateway
+rows (env context), then the platform-plane rows (SYSTEM_ENV_ID context),
+returning `env` before `org` before `sys`, ordered by `priority` ascending
+(lower first). The first row is primary; later rows are failover targets.
+
+**Failure typing.** A provider answers a typed `ProviderError`:
+`Retryable` (429 rate limit, 5xx, transport failure), `Permanent` (4xx the
+provider will keep rejecting - a rejected number or sender), `Credential`
+(a `*_ref` that could not be resolved). Retryable and Credential keep the
+delivery pending and follow the backoff curve; Permanent lands the delivery
+in `post.dlq` immediately without burning the retry budget. A retryable
+failure on the primary fails over to the next route before the schedule sees
+it.
+
+**Credentials.** Every credential is a `*_ref` key in `gateways.config`,
+resolved tenant-scoped from Sentin8:Secrets at dispatch time (the
+`post-gateways` workload presents `x-sentin8-target-env-id`; secrets
+DESIGN.md §5). `resolve_ref` fails with `ProviderError::Credential` when the
+reference is missing or unresolvable. Plaintext never enters the database,
+never appears in a response, and is zeroized on drop. The email/push
+providers use a workload certificate and store no secret at all; the email
+adapter derives the env's `email8:mta` host from `sys.environments` /
+`sys.organizations` (declared cross-schema SELECT grants) unless the gateway
+row names `base_url` explicitly.
+
+**Write-time validation.** `POST /v1/gateways` validates the `(channel,
+provider)` pair (`ProviderKind::parse`) and rejects an unsupported pair with
+422 - the adapter seam never silently stubs an unknown provider.
+
 ## 5. Cross-Cutting Concerns
 
 - **Authentication**: shared bearer verify; the Shield enforced
@@ -311,11 +374,14 @@ Emitted notification events:
   produces carry idempotency keys (`{id}`, `read-{id}`) for
   effectively-once badge counting; the view-channel insert dedupes by
   `(inbox_id, channel)` semantics (single insert per drain).
-- **Secrets**: gateway credentials only by `{"secret_ref": "backend://…"}`
-  in `gateways.config`, resolved at delivery time via
-  `sentin8::secrets::resolve_credential` (zeroize-on-drop, never logged);
-  the SMTP relay endpoint itself is declared in
-  `config.gateway_url` (non-secret, self-hosted bridge).
+- **Secrets**: gateway credentials only by `*_ref` keys in
+  `gateways.config` (`auth_token_ref`, `secret_key_ref`, `secret_ref`),
+  resolved tenant-scoped at dispatch time via
+  `sentin8_secrets_sdk::secrets::resolve_credential_as_env` (the
+  `post-gateways` workload holds `sentin8:secrets:secret:read`; secrets
+  DESIGN.md §5 - zeroize-on-drop, never logged). The email8 and push
+  providers need no secret (workload-certificate identity). The SMTP relay
+  endpoint itself is declared in `config.gateway_url` (non-secret).
 - **Audit journaling**: `post.audit_journal` for Shield decisions +
   policy-admin writes (fire-and-forget, context-first); the Sys pusher
   is not wired here yet.
@@ -331,12 +397,13 @@ flowchart TD
     C --> D[batch ≤ 50 undelivered]
     D --> E[view insert] --> F[BusClient produce notification]
     F -->|fail| LOG[debug log; delivery already terminal]
-    D --> GW[gateway dispatch]
-    GW -->|email + gateway_url| SMTP[SMTP relay POST]
+    D --> GW[provider dispatch]
+    GW -->|email8 / smtp_relay| SMTP[email provider POST]
     SMTP -->|success| OKD[deliveries SENT]
-    SMTP -->|failure| RETRY[next_retry_at + DLQ]
-    GW -->|no adapter| LG[stub log]
-    GWD2[secret_ref resolve fail] --> W2[warn + proceed without credential]
+    SMTP -->|retryable| RETRY[next_retry_at + failover/DLQ]
+    GW -->|permanent 4xx| DLQ[post.dlq immediately]
+    GW -->|"no route"| LG[channel off]
+    GWD2[credential resolve fail] --> W2[Credential error - retry on curve]
     ERR[relay drain error] --> S2[2s sleep; retry next wake]
     LERR[listener error] --> RC[1s reconnect + re-listen]
     REP[replay: DELETE dlq → inbox undelivered → deliveries pending] --> A
@@ -344,14 +411,15 @@ flowchart TD
 
 - **Crash recovery**: the relay drains pre-existing undelivered rows at
   startup before entering the listen loop.
-- **External-channel failures** ride the adapter seam: the email
-  channel dispatches through the SMTP HTTP relay when the gateway row
-  declares `config.gateway_url` (rendered subject/body from templates,
-  row literals as fallback); `simulate_failure` in the gateway config
-  turns every attempt into a failure so the retry curve (1s → 5s →
-  30s → 2m → 10m) and DLQ landing are exercisable without a provider.
-  Channels without a real adapter keep the stub dispatch. The View
-  record is the source of truth and delivery stays terminal.
+- **External-channel failures** ride the adapter seam: every channel
+  dispatches through its configured provider (`email8` / `smtp_relay` /
+  `twilio` / `sns` / `sentin8:push`, §4.1). A retryable failure follows
+  the backoff curve (1s → 5s → 30s → 2m → 10m) and fails over to the next
+  route when one is configured; a permanent failure lands the delivery in
+  the DLQ immediately. `simulate_failure` in a gateway config turns every
+  attempt into a retryable failure so the curve and DLQ are exercisable
+  without a provider. The View record is the source of truth and delivery
+  stays terminal.
 - **Replay**: resets the inbox row to undelivered + re-pends the
   delivery rows so the relay re-drains (missing ids currently return OK
   without a 404).
@@ -419,15 +487,19 @@ graph TD
 ```
 
 - Pure tests pin the produce contract (envelope completeness, colon
-  naming, idempotency keys, publisher identity), the gateway dispatch
-  matrix, and the Shield engine behavior through `load_from_rows`.
-- **Deliberately NOT tested here**: real provider delivery (gateways are
-  stubs), relay timing (covered by relay integration), TLS (platform).
+  naming, idempotency keys, publisher identity), the external-channel
+  dispatch matrix, the provider failure taxonomy (retryable vs permanent,
+  channel/provider pairing), the AWS SigV4 signing helpers, and the Shield
+  engine behavior through `load_from_rows`.
+- **Deliberately NOT tested here**: live provider delivery (needs real
+  credentials), relay timing (covered by relay integration), TLS
+  (platform).
 
 ## 10. Open Questions
 
-- The design already specifies the full retry curve (post design §4.6); the
-  gateway adapters implement it when real providers land.
+- The retry curve and priority failover are implemented in the adapters;
+  provider-specific rate-limit handling (per-account throttles) may want
+  its own limiter if a tenant's volume grows.
 - `replay_dlq` returns 404 when the DELETE returns no row (mechanical).
 - `delete_gateway` gains `AND env_id = $caller_env` (platform-admin bypass via
   `has_scope("sys:admin")`).

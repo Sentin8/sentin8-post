@@ -44,9 +44,17 @@ anyhow = "1"
 utoipa = { version = "5", features = ["chrono", "uuid"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots-no-provider", "json"], default-features = false }
 sentin8-secrets-sdk = { git = "https://github.com/Sentin8/sentin8-secrets", tag = "secrets-sdk-v1.0.2" }
+# AWS SigV4 request signing for the Amazon SNS provider adapter (hmac + sha2
+# + hex are already resolved in the offline crate cache).
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
 
 # Dev-tree SDK override (temporary local iteration) - resolve the SDK from
 # the sibling checkout so cross-crate changes are testable before a tag.
+[patch."https://github.com/Sentin8/sentin8-secrets"]
+sentin8-secrets-sdk = { path = "../sentin8-secrets/sdk/facade" }
+
 [patch."https://github.com/Sentin8/sentin8-sdk"]
 sentin8 = { path = "../sentin8-sdk/facade" }
 sentin8-middleware = { path = "../sentin8-sdk/core/middleware" }

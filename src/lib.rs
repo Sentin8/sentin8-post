@@ -35,6 +35,10 @@ pub mod policy;
 pub mod policy_admin;
 /// Policy hot-reload consumer.
 pub mod policy_reloader;
+/// Delivery provider adapters (email8, sms, push).
+pub mod providers;
+/// HTTP transport for the provider adapters.
+pub mod providers_http;
 /// Service self-registration declarations.
 pub mod registration;
 pub mod sdui_aliases;

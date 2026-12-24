@@ -91,11 +91,17 @@ CREATE TABLE IF NOT EXISTS post.gateways (
     provider    TEXT NOT NULL,
     config      JSONB NOT NULL DEFAULT '{}',
     is_enabled  BOOLEAN NOT NULL DEFAULT false,
+    -- Dispatch order within a channel: lower first. The first enabled row
+    -- is the primary; later rows are failover targets on a retryable failure
+    -- (post DESIGN §4 "Provider adapters").
+    priority    INTEGER NOT NULL DEFAULT 100,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_post_gateways_scope ON post.gateways (scope, env_id, channel);
+CREATE INDEX IF NOT EXISTS idx_post_gateways_channel_priority
+    ON post.gateways (channel, priority) WHERE is_enabled = true;
 
 -- ── post.dlq ──────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS post.dlq (

@@ -39,7 +39,7 @@ sequenceDiagram
     participant IN as post.inbox
     participant B as Sentin8:Bus
     participant C as BFF ws consumer
-    participant G as External gateway (SMTP relay / stub)
+    participant G as External provider (email8 / sms / push)
     S->>PO: POST /v1/messages (or outbox → produce API)
     PO->>IN: INSERT inbox row (same tx as domain write)
     Note over IN: AFTER INSERT trigger → pg_notify
@@ -47,7 +47,7 @@ sequenceDiagram
     PO->>PO: 1. View-channel delivery (instant)
     PO->>C: 2. notification.received → Bus event
     PO->>C: ws push to user's app
-    PO->>G: 3. external channels (email: SMTP relay, others: stub)
+    PO->>G: 3. external channels (email8 / twilio / sns / sentin8:push)
     PO->>IN: 4. mark delivered
 ```
 
@@ -94,17 +94,18 @@ sequenceDiagram
   transport-tier rule (WS only for chat, SSE for pushes, HTTP for
   queries) is respected by producing through the Bus instead of
   opening a Post→BFF socket.
-- **Secret references for gateway credentials.** `backend://path`
-  refs resolve via the shared Secrets chain at delivery time - a DB
-  dump never contains provider keys, and rotation needs no restart.
-- **SMTP via HTTP relay adapter (target state).** The email channel
-  rides a real SMTP relay when the gateway row declares
-  `config.gateway_url` (a self-hostable SMTP-to-HTTP bridge endpoint);
-  the relay owns the SMTP conversation with the upstream MTA. The
-  rendered subject/body (templates, POST-7) flow to the relay; row
-  literals are the fallback. Channels without a real adapter (sms,
-  push, web_push, mail) keep the stub dispatch behind the same
-  `gateway_dispatch` seam.
+- **Secret references for gateway credentials.** `*_ref` config keys
+  resolve tenant-scoped via the shared Secrets chain at delivery time -
+  a DB dump never contains provider keys, and rotation needs no restart.
+- **Real provider adapters per channel.** Each channel dispatches through
+  a configured provider, selected per environment with priority ordering
+  (first enabled row is primary, later rows are failover): email via
+  `email8` (`POST {email8-mta}/v1/send`, M2M workload certificate) or
+  `smtp_relay`; SMS via `twilio` or `sns` (AWS SigV4); push / web_push
+  via `sentin8:push`. A retryable failure fails over to the next route
+  and follows the backoff curve; a permanent failure lands in the DLQ
+  directly. The rendered subject/body (templates) flow to the adapter;
+  row literals are the fallback.
 - **Idempotent mark-read events.** Idempotency keys
   (`{action}-{message_id}`) make at-least-once delivery
   effectively-once for badge counters.
@@ -142,9 +143,9 @@ sequenceDiagram
 
 ## 7. Unresolved Questions / Future Designs
 
-- FCM/APNs push adapters land behind the same `gateway_dispatch` seam
-  as the SMTP relay (the seam is the contract; retry/DLQ machinery is
-  already adapter-agnostic).
+- Per-channel provider configuration is env-tiered with priority
+  failover; a new provider is a new `ProviderKind` + adapter behind the
+  same dispatch seam.
 - User-level channel preferences live in `notification_preferences`
   (`(env, user) → muted_categories[], quiet-hours window`); the relay's
   fan-out filter consults them before external channels attempt - the

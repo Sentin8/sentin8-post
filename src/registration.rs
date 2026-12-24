@@ -10,15 +10,35 @@
 //! See the service design docs.
 
 use sentin8::registration::{
-    AdminScope, AdminUi, AdminUiPage, PgRole, PolicySetDecl, Registration, RelationDecl,
-    SqlMigration,
+    AdminScope, AdminUi, AdminUiPage, CrossSchemaGrant, PgRole, PolicySetDecl, Registration,
+    RelationDecl, SqlMigration,
 };
 const PG_ROLES: &[PgRole] = &[PgRole {
     scope: "sentin8:post:read,sentin8:post:write",
     role: "sentin8_post_service",
     bypass_rls: false,
     database: "sentin8",
-    cross_schema_grants: &[],
+    // Declared cross-schema reads (never blanket): branding resolution
+    // already reads sys.branding/sys.environments for templates, and the
+    // provider adapters derive the env's domain (`{env_slug}.{org_domain}`)
+    // to build a peer service URL. SELECT-only; writes go through owners.
+    cross_schema_grants: &[
+        CrossSchemaGrant {
+            schema: "sys",
+            table: "environments",
+            privilege: "SELECT",
+        },
+        CrossSchemaGrant {
+            schema: "sys",
+            table: "organizations",
+            privilege: "SELECT",
+        },
+        CrossSchemaGrant {
+            schema: "sys",
+            table: "branding",
+            privilege: "SELECT",
+        },
+    ],
 }];
 
 const ADMIN_UI_PAGES: &[AdminUiPage] = &[
@@ -89,6 +109,7 @@ const ADMIN_UI_PAGES: &[AdminUiPage] = &[
 
 const SQL_1_INIT: &str = include_str!("../sql/init.sql");
 const SQL_2_PREFERENCES_TEMPLATES: &str = include_str!("../sql/v2_preferences_templates.sql");
+const SQL_3_GATEWAY_PRIORITY: &str = include_str!("../sql/v3_gateway_priority.sql");
 
 /// Default declarative policy sets (Sentin8:Policy design /):
 /// action-granular scope permits over the LIVE effective scope set. Seeded
@@ -134,6 +155,23 @@ const M2M_GRANTS: &[sentin8::registration::M2mGrant] = &[
         workload: "post-push",
         scopes: &["sentin8:push:deliver:write"],
     },
+    // The email channel adapter (email8-mta DESIGN.md §4.1): Post hands a
+    // transactional email to Email8:Mta's `POST /v1/send` with the
+    // `post-email8` certificate as identity. Deliberately the granular
+    // `email8:message:send` scope, NOT the user-mailbox
+    // `email8:submission:send` scope.
+    sentin8::registration::M2mGrant {
+        workload: "post-email8",
+        scopes: &["email8:message:send"],
+    },
+    // Per-env gateway credentials resolve through Sentin8:Secrets with the
+    // tenant selector (secrets DESIGN §5): the tenant-scoped resolve of an
+    // env's Twilio/SNS credential needs the read scope on the calling
+    // workload (post DESIGN §5).
+    sentin8::registration::M2mGrant {
+        workload: "post-gateways",
+        scopes: &["sentin8:secrets:secret:read"],
+    },
     sentin8::registration::M2mGrant {
         workload: "sentin8:post",
         scopes: &["sentin8:bus:produce"],
@@ -159,7 +197,7 @@ const M2M_GRANTS: &[sentin8::registration::M2mGrant] = &[
 
 /// Handle print.
 pub fn print(section: Option<String>) -> anyhow::Result<()> {
-        // The utoipa dump lives OUTSIDE this file (OPENAPI_DUMP static in
+    // The utoipa dump lives OUTSIDE this file (OPENAPI_DUMP static in
     // main.rs/lib.rs): test harnesses embedding this file via #[path] carry
     // neither the static nor the openapi module and never print a spec.
     #[cfg(not(test))]
@@ -208,6 +246,11 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
                 version: 2,
                 name: "preferences_templates",
                 sql: SQL_2_PREFERENCES_TEMPLATES,
+            },
+            SqlMigration {
+                version: 3,
+                name: "gateway_priority",
+                sql: SQL_3_GATEWAY_PRIORITY,
             },
         ],
         pg_roles: PG_ROLES,

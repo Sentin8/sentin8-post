@@ -146,10 +146,11 @@ fn produce_request_roundtrip() {
 // ── Gateway-stub dispatch matrix (relay step 3, Epic 18.2) ──────────────
 
 /// Which gateway channels fire for a message - mirrors the category /
-/// recipient decisions in `inbox_relay.rs::drain` (stubs log; the dispatch
+/// recipient decisions in `inbox_relay.rs::external_channels` (the dispatch
 /// decision itself is the contract).
 fn gateway_dispatch(
     recipient_email: Option<&str>,
+    recipient_phone: Option<&str>,
     metadata: &serde_json::Value,
     category: &str,
 ) -> Vec<&'static str> {
@@ -157,18 +158,16 @@ fn gateway_dispatch(
     if recipient_email.is_some_and(|e| !e.is_empty()) {
         out.push("email");
     }
-    if metadata
-        .get("recipient_phone")
-        .and_then(|v| v.as_str())
-        .is_some_and(|p| !p.is_empty())
-    {
+    let phone =
+        recipient_phone.or_else(|| metadata.get("recipient_phone").and_then(|v| v.as_str()));
+    if phone.is_some_and(|p| !p.is_empty()) {
         out.push("sms");
     }
     if category == "security" || category == "transaction" {
         out.push("push");
     }
     if category == "security" {
-        out.push("web-push");
+        out.push("web_push");
     }
     if category == "statement" || category == "letter" {
         out.push("mail");
@@ -179,7 +178,7 @@ fn gateway_dispatch(
 #[test]
 fn gateway_dispatch_email_only() {
     assert_eq!(
-        gateway_dispatch(Some("u@example.com"), &json!({}), "info"),
+        gateway_dispatch(Some("u@example.com"), None, &json!({}), "info"),
         vec!["email"]
     );
 }
@@ -187,47 +186,54 @@ fn gateway_dispatch_email_only() {
 #[test]
 fn gateway_dispatch_empty_email_skipped() {
     // Empty-string email must not fire the email gateway.
-    assert!(gateway_dispatch(Some(""), &json!({}), "info").is_empty());
+    assert!(gateway_dispatch(Some(""), None, &json!({}), "info").is_empty());
 }
 
 #[test]
-fn gateway_dispatch_sms_via_metadata() {
+fn gateway_dispatch_sms_via_phone() {
+    // The inbox row's recipient_phone column is the primary source.
     assert_eq!(
-        gateway_dispatch(None, &json!({ "recipient_phone": "+15551234567" }), "info"),
+        gateway_dispatch(None, Some("+15551234567"), &json!({}), "info"),
+        vec!["sms"]
+    );
+    // The producer's metadata.recipient_phone stays the compatibility source.
+    assert_eq!(
+        gateway_dispatch(
+            None,
+            None,
+            &json!({ "recipient_phone": "+15551234567" }),
+            "info"
+        ),
         vec!["sms"]
     );
     // Empty phone number must not fire.
-    assert!(gateway_dispatch(None, &json!({ "recipient_phone": "" }), "info").is_empty());
+    assert!(gateway_dispatch(None, None, &json!({ "recipient_phone": "" }), "info").is_empty());
 }
 
 #[test]
 fn gateway_dispatch_push_categories() {
-    assert!(gateway_dispatch(None, &json!({}), "security").contains(&"push"));
-    assert!(gateway_dispatch(None, &json!({}), "transaction").contains(&"push"));
-    assert!(!gateway_dispatch(None, &json!({}), "marketing").contains(&"push"));
+    assert!(gateway_dispatch(None, None, &json!({}), "security").contains(&"push"));
+    assert!(gateway_dispatch(None, None, &json!({}), "transaction").contains(&"push"));
+    assert!(!gateway_dispatch(None, None, &json!({}), "marketing").contains(&"push"));
 }
 
 #[test]
 fn gateway_dispatch_web_push_security_only() {
-    assert!(gateway_dispatch(None, &json!({}), "security").contains(&"web-push"));
-    assert!(!gateway_dispatch(None, &json!({}), "transaction").contains(&"web-push"));
+    assert!(gateway_dispatch(None, None, &json!({}), "security").contains(&"web_push"));
+    assert!(!gateway_dispatch(None, None, &json!({}), "transaction").contains(&"web_push"));
 }
 
 #[test]
 fn gateway_dispatch_mail_categories() {
-    assert!(gateway_dispatch(None, &json!({}), "statement").contains(&"mail"));
-    assert!(gateway_dispatch(None, &json!({}), "letter").contains(&"mail"));
-    assert!(!gateway_dispatch(None, &json!({}), "info").contains(&"mail"));
+    assert!(gateway_dispatch(None, None, &json!({}), "statement").contains(&"mail"));
+    assert!(gateway_dispatch(None, None, &json!({}), "letter").contains(&"mail"));
+    assert!(!gateway_dispatch(None, None, &json!({}), "info").contains(&"mail"));
 }
 
 #[test]
 fn gateway_dispatch_security_fires_all_applicable() {
-    let d = gateway_dispatch(
-        Some("a@b.c"),
-        &json!({ "recipient_phone": "+1" }),
-        "security",
-    );
-    assert_eq!(d, vec!["email", "sms", "push", "web-push"]);
+    let d = gateway_dispatch(Some("a@b.c"), Some("+1"), &json!({}), "security");
+    assert_eq!(d, vec!["email", "sms", "push", "web_push"]);
 }
 
 // ── Handler wire formats ────────────────────────────────────────────────

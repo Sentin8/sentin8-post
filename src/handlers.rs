@@ -895,6 +895,10 @@ pub struct CreateGatewayRequest {
     pub config: serde_json::Value,
     /// Whether enabled.
     pub is_enabled: bool,
+    /// Dispatch order within the channel (lower first; default 100). The
+    /// first enabled row is primary, later rows are failover targets.
+    #[serde(default)]
+    pub priority: Option<i32>,
 }
 
 /// `GET /v1/gateways` - list gateway configs.
@@ -937,12 +941,12 @@ pub async fn list_gateways(
         .await;
     // org_id is resolved internally from env_id; not stored on gateways table
     let rows = sqlx::query(
-        r#"SELECT id, scope, env_id, channel, provider, config, is_enabled, created_at, updated_at
+        r#"SELECT id, scope, env_id, channel, provider, config, is_enabled, priority, created_at, updated_at
              FROM gateways
             WHERE (scope = 'sys' AND env_id = $2)
                OR (scope = 'org' AND env_id = $2)
                OR (scope = 'env' AND env_id = $1)
-            ORDER BY scope, channel"#,
+            ORDER BY channel, priority, scope"#,
     )
     .bind(a.env_id())
     .bind(sentin8::config::SYSTEM_ENV_ID)
@@ -958,6 +962,7 @@ pub async fn list_gateways(
             let provider: String = r.get("provider");
             let config: serde_json::Value = r.get("config");
             let is_enabled: bool = r.get("is_enabled");
+            let priority: i32 = r.get("priority");
             let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
             let updated_at: chrono::DateTime<chrono::Utc> = r.get("updated_at");
             serde_json::json!({
@@ -967,6 +972,7 @@ pub async fn list_gateways(
                 "provider": provider,
                 "config": config,
                 "is_enabled": is_enabled,
+                "priority": priority,
                 "created_at": created_at,
                 "updated_at": updated_at,
             })
@@ -983,8 +989,9 @@ pub async fn list_gateways(
     path = "/v1/gateways",
     request_body = CreateGatewayRequest,
     responses(
-        (status = 200, description = "Gateway created"),
+        (status = 201, description = "Gateway created"),
         (status = 403, description = "Missing post:write scope"),
+        (status = 422, description = "Unsupported provider for the channel"),
     ),
     security(("sentin8:post:write" = [])),
     tag = "post",
@@ -1005,6 +1012,12 @@ pub async fn create_gateway(
     )
     .await?;
     let scope = req.scope.as_str();
+    // Provider must be one Post actually implements for that channel
+    // (post DESIGN §4 "Provider adapters") - an unknown pair is refused at
+    // write time rather than silently stubbed at delivery.
+    if let Err(msg) = crate::providers::ProviderKind::parse(&req.channel, &req.provider) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+    }
     // Sys/org-scope gateways are the platform plane (post design :
     // `post:admin` | platform admins) - a caller without `sentin8:sys:admin`
     // is rejected before any tenant mapping happens.
@@ -1045,8 +1058,8 @@ pub async fn create_gateway(
         .execute(&mut *conn)
         .await;
     let row = sqlx::query(
-        r#"INSERT INTO gateways (env_id, scope, channel, provider, config, is_enabled)
-           VALUES ($1, $2, $3, $4, $5, $6)
+        r#"INSERT INTO gateways (env_id, scope, channel, provider, config, is_enabled, priority)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
            RETURNING id"#,
     )
     .bind(env_id)
@@ -1055,6 +1068,7 @@ pub async fn create_gateway(
     .bind(&req.provider)
     .bind(&req.config)
     .bind(req.is_enabled)
+    .bind(req.priority.unwrap_or(100))
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

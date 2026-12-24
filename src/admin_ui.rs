@@ -26,6 +26,26 @@ pub struct TargetEnvQuery {
     pub target_env_id: Option<String>,
 }
 
+/// Build the provider help text from the adapter catalog so the form never
+/// drifts from what the server actually accepts (post DESIGN §4 "Provider
+/// adapters").
+fn provider_help_text() -> String {
+    let channels = ["email", "sms", "push", "web_push"];
+    let mut parts = Vec::new();
+    for channel in channels {
+        let providers: Vec<&str> = crate::providers::ProviderKind::for_channel(channel)
+            .iter()
+            .filter_map(|p| crate::providers::ProviderKind::parse(channel, p).ok())
+            .map(|kind| kind.name())
+            .collect();
+        parts.push(format!("{channel} -> {}", providers.join(" or ")));
+    }
+    format!(
+        "Provider for the channel: {}. The server rejects a provider that does not serve the channel.",
+        parts.join("; ")
+    )
+}
+
 /// Fetch admin ui.
 #[utoipa::path(
     get,
@@ -147,6 +167,10 @@ pub async fn get_admin_ui(
                                 value: "push".into(),
                                 label: "Push".into(),
                             },
+                            FormFieldOption {
+                                value: "web_push".into(),
+                                label: "Web Push".into(),
+                            },
                         ]),
                         validation: None,
                         width: None,
@@ -158,12 +182,14 @@ pub async fn get_admin_ui(
                         label: "Provider".into(),
                         field_type: FormFieldType::Text,
                         required: true,
-                        placeholder: Some("e.g. smtp".into()),
+                        placeholder: Some(
+                            "email8 | smtp_relay | twilio | sns | sentin8:push".into(),
+                        ),
                         default_value: None,
                         options: None,
                         validation: None,
                         width: None,
-                        help_text: None,
+                        help_text: Some(provider_help_text()),
                         visible_if: None,
                     },
                     WidgetFormField {
@@ -171,12 +197,38 @@ pub async fn get_admin_ui(
                         label: "Config (JSON)".into(),
                         field_type: FormFieldType::Text,
                         required: false,
-                        placeholder: Some("{\"host\":\"...\",\"port\":25}".into()),
+                        placeholder: Some(
+                            "{\"from\":\"no-reply@mail.example\",\"from_name\":\"...\"}".into(),
+                        ),
                         default_value: None,
                         options: None,
                         validation: None,
                         width: None,
-                        help_text: Some("Provider-specific config as JSON.".into()),
+                        help_text: Some(
+                            "Provider config as JSON. Credentials are REFERENCES only: \
+                             twilio {account_sid, from_number, auth_token_ref}; \
+                             sns {region, access_key_id, secret_key_ref}; \
+                             email8 {from, from_name}; smtp_relay {gateway_url, secret_ref}."
+                                .into(),
+                        ),
+                        visible_if: None,
+                    },
+                    WidgetFormField {
+                        key: "priority".into(),
+                        label: "Priority".into(),
+                        field_type: FormFieldType::Text,
+                        required: false,
+                        placeholder: Some("100".into()),
+                        default_value: Some(serde_json::json!(100)),
+                        options: None,
+                        validation: None,
+                        width: None,
+                        help_text: Some(
+                            "Dispatch order within the channel (lower first). The first \
+                             enabled row is primary; later rows are failover on retryable \
+                             failures."
+                                .into(),
+                        ),
                         visible_if: None,
                     },
                     WidgetFormField {

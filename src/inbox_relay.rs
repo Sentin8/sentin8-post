@@ -216,6 +216,15 @@ async fn drain(
         let body: String = row.get("body");
         let metadata: serde_json::Value = row.get("metadata");
         let recipient_email: Option<String> = row.get("recipient_email");
+        // SMS recipient: the inbox row's `recipient_phone` column, with the
+        // producer's `metadata.recipient_phone` as the compatibility source.
+        let recipient_phone: Option<String> =
+            row.try_get("recipient_phone").ok().flatten().or_else(|| {
+                metadata
+                    .get("recipient_phone")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
 
         // 1. Create "View" channel delivery (always succeeds, record of
         // truth). Dedupe on (inbox_id, channel): an inbox row with a
@@ -325,6 +334,7 @@ async fn drain(
             env_id,
             &category,
             recipient_email.as_deref(),
+            recipient_phone.as_deref(),
             prefs.as_ref(),
             &metadata,
         )
@@ -355,7 +365,8 @@ async fn drain_one(
         .await;
     let row = sqlx::query(
         r#"SELECT id, env_id, message_type, category,
-                  recipient_user_id, recipient_email, subject, body, metadata
+                  recipient_user_id, recipient_email, recipient_phone,
+                  subject, body, metadata
              FROM inbox
             WHERE id = $1 AND env_id = $2 AND delivered = false"#,
     )
@@ -553,14 +564,21 @@ async fn render_template(
     Ok(Some((render(&subject_tpl), render(&body_tpl))))
 }
 
-/// Which external gateway channels apply to a message - the stub dispatch
-/// matrix keyed by category + recipient (`sms` rides
-/// `metadata.recipient_phone`, read inside the stub itself; mirrored by
-/// tests/policy.rs).
-fn external_channels(category: &str, recipient_email: Option<&str>) -> Vec<&'static str> {
+/// Which external gateway channels apply to a message - the dispatch
+/// matrix keyed by category + recipient (`sms` rides the inbox row's
+/// `recipient_phone` or `metadata.recipient_phone`; mirrored by
+/// tests/integration.rs).
+fn external_channels(
+    category: &str,
+    recipient_email: Option<&str>,
+    recipient_phone: Option<&str>,
+) -> Vec<&'static str> {
     let mut out = Vec::new();
     if recipient_email.is_some_and(|e| !e.is_empty()) {
         out.push("email");
+    }
+    if recipient_phone.is_some_and(|p| !p.is_empty()) {
+        out.push("sms");
     }
     if category == "security" || category == "transaction" {
         out.push("push");
@@ -574,53 +592,95 @@ fn external_channels(category: &str, recipient_email: Option<&str>) -> Vec<&'sta
     out
 }
 
+/// One enabled gateway row for a channel (post DESIGN §3 `post.gateways`).
+#[derive(Debug, Clone)]
+pub struct GatewayRow {
+    /// Which provider this row names (validated against the channel).
+    pub provider: String,
+    /// Non-secret provider config (`*_ref` keys hold references only).
+    pub config: serde_json::Value,
+}
+
+/// Resolve the enabled gateway rows for a channel, in priority order.
+///
+/// Scope precedence: an env row wins over the platform (`sys`) row, and
+/// rows at the same scope are ordered by their `priority` column (lower
+/// first). The caller tries them in order - the first row is the primary,
+/// later rows are failover targets.
+///
+/// The gateways table is FORCE-RLS'd on the current env, so this runs TWO
+/// context-bound reads: the env's own rows under the env's context, then
+/// the platform rows (which live in SYSTEM_ENV_ID) under the system
+/// context.
+pub async fn routes_for_channel(
+    pool: &sqlx::PgPool,
+    env_id: uuid::Uuid,
+    channel: &str,
+) -> Result<Vec<GatewayRow>, sqlx::Error> {
+    async fn read(
+        pool: &sqlx::PgPool,
+        ctx_env: uuid::Uuid,
+        channel: &str,
+    ) -> Result<Vec<(String, serde_json::Value, String)>, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
+            .bind(ctx_env)
+            .execute(&mut *tx)
+            .await;
+        let rows = sqlx::query(
+            r#"SELECT provider, config, scope
+                 FROM gateways
+                WHERE channel = $1 AND is_enabled = true
+                ORDER BY priority ASC, created_at ASC"#,
+        )
+        .bind(channel)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("provider"), r.get("config"), r.get("scope")))
+            .collect())
+    }
+
+    let mut out = Vec::new();
+    // Env-scoped rows first (the env's own configuration).
+    for (provider, config, _) in read(pool, env_id, channel).await? {
+        out.push(GatewayRow { provider, config });
+    }
+    // Then the platform-plane rows (sys/org live in SYSTEM_ENV_ID).
+    if env_id != sentin8::config::SYSTEM_ENV_ID {
+        for (provider, config, _) in read(pool, sentin8::config::SYSTEM_ENV_ID, channel).await? {
+            out.push(GatewayRow { provider, config });
+        }
+    }
+    Ok(out)
+}
+
 /// Attempt the external gateway channels for one inbox row.
 ///
-/// Gateway config: any enabled gateway row for this env turns the external
-/// channels ON; with no gateway configured no delivery rows are created at
-/// all (post DESIGN §10). The `config` JSONB may carry `simulate_failure:
-/// true` - a test seam that makes every attempt fail with "simulated
-/// gateway failure" so the backoff curve + DLQ land are exercisable
-/// without a real provider (the real adapter drops straight in later).
-/// A `secret_ref` is resolved at delivery time and never logged
-/// (post DESIGN §5 secrets rule).
+/// Provider routing: each channel resolves its enabled gateway rows in
+/// priority order (env before platform, `priority` ascending - post DESIGN
+/// §4 "Provider adapters"). The FIRST row is the primary; if its dispatch
+/// fails RETRYABLY, the next row is tried (failover), and only when every
+/// eligible route fails does the delivery schedule a retry. A PERMANENT
+/// failure on the primary (bad number, rejected sender) settles the
+/// channel at once - failing over would not help. No enabled gateway row
+/// for a channel means that channel is off (post DESIGN §10).
+#[allow(clippy::too_many_arguments)]
 async fn attempt_external_delivery(
     pool: &sqlx::PgPool,
     inbox_id: uuid::Uuid,
     env_id: uuid::Uuid,
     category: &str,
     recipient_email: Option<&str>,
+    recipient_phone: Option<&str>,
     _prefs: Option<&UserPreferences>,
     metadata: &serde_json::Value,
 ) -> Result<(), sqlx::Error> {
-    let channels = external_channels(category, recipient_email);
+    let channels = external_channels(category, recipient_email, recipient_phone);
     if channels.is_empty() {
         return Ok(());
-    }
-
-    // Gateway lookup must run under the env's tenant context (FORCE RLS
-    // silences a context-free SELECT - post DESIGN §5).
-    let cfg = match gateway_config_for_env(pool, env_id).await? {
-        Some(c) => c,
-        None => return Ok(()),
-    };
-    let simulate_failure = cfg
-        .get("simulate_failure")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if let Some(secret_ref) = cfg
-        .get("secret_ref")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-    {
-        match sentin8_secrets_sdk::secrets::resolve_credential(&secret_ref).await {
-            Ok(_) => {
-                tracing::debug!(message_id = %inbox_id, "post: gateway credential resolved (never logged)");
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "post: gateway secret_ref does not resolve - delivery proceeds without credential");
-            }
-        }
     }
 
     // Template rendering (POST-7): when the inbox row carries
@@ -628,71 +688,87 @@ async fn attempt_external_delivery(
     // subject/body are rendered from `post.templates` with `{{var}}`
     // substitution - branding (`primary_color`, `logo_url`) resolves from
     // `sys.branding` into the render vars (non-empty wins, org base →
-    // env override). Unresolvable template → falls back to the producer's
+    // env override). Unresolvable template falls back to the producer's
     // literal subject/body (never blocks delivery).
-    let (subject, body) = match render_template(pool, env_id, metadata).await {
-        Ok(Some(rendered)) => rendered,
-        Ok(None) => {
-            let row_subject: String = sqlx::query_scalar("SELECT subject FROM inbox WHERE id = $1")
-                .bind(inbox_id)
-                .fetch_one(pool)
-                .await
-                .unwrap_or_default();
-            let row_body: String = sqlx::query_scalar("SELECT body FROM inbox WHERE id = $1")
-                .bind(inbox_id)
-                .fetch_one(pool)
-                .await
-                .unwrap_or_default();
-            (row_subject, row_body)
-        }
-        Err(e) => return Err(e),
+    let rendered = render_delivery_content(pool, inbox_id, env_id, metadata).await;
+    let (subject, body, body_format) = rendered;
+    let recipient_user_id = inbox_field_uuid(pool, inbox_id, env_id, "recipient_user_id").await;
+    let deep_link = metadata
+        .get("deep_link")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let message = crate::providers::OutboundMessage {
+        inbox_id,
+        subject: subject.clone(),
+        body: body.clone(),
+        body_format,
+        recipient_email: recipient_email.map(str::to_string),
+        recipient_phone: recipient_phone.map(str::to_string),
+        recipient_user_id,
+        deep_link,
     };
+
     for channel in channels {
-        match external_attempt(
-            pool,
-            inbox_id,
-            env_id,
-            channel,
-            simulate_failure,
-            &cfg,
-            &subject,
-            &body,
-        )
-        .await
-        {
-            Ok(()) => {
-                tracing::debug!(message_id = %inbox_id, channel = %channel, "post: external delivery accepted (stub)");
+        let routes = routes_for_channel(pool, env_id, channel).await?;
+        if routes.is_empty() {
+            // No gateway for this channel: the channel is off.
+            continue;
+        }
+        // ONE delivery-row claim per channel pass: the attempt count is
+        // stamped once here, so a failover across routes is still one
+        // attempt (a route that cannot deliver is not three retries).
+        let Some(delivery_id) = claim_delivery_row(pool, env_id, channel, inbox_id).await? else {
+            continue; // budget spent or already terminal
+        };
+        // Try the routes in priority order. The last failure is what the
+        // retry/DLQ schedule sees.
+        let mut last_error: Option<crate::providers::ProviderError> = None;
+        let mut settled = false;
+        for gateway in &routes {
+            match dispatch_to_provider(pool, env_id, channel, gateway, &message).await {
+                Ok(receipt) => {
+                    mark_delivery_sent(pool, env_id, delivery_id, &receipt).await?;
+                    tracing::debug!(message_id = %inbox_id, channel = %channel, provider = %gateway.provider, "post: external delivery accepted");
+                    settled = true;
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(message_id = %inbox_id, channel = %channel, provider = %gateway.provider, error = %err, "post: external delivery attempt failed");
+                    // Retryable -> failover to the next route. Permanent ->
+                    // failover cannot fix a rejected recipient, settle now.
+                    let retryable = crate::providers::is_retryable(&err);
+                    last_error = Some(err);
+                    if !retryable {
+                        break;
+                    }
+                }
             }
-            Err(err) => schedule_retry_or_dlq(pool, inbox_id, env_id, channel, &err).await?,
+        }
+        if !settled {
+            if let Some(err) = last_error {
+                let permanent = !crate::providers::is_retryable(&err);
+                let err = err.to_string();
+                schedule_retry_or_dlq(pool, inbox_id, env_id, channel, &err, permanent).await?;
+            }
         }
     }
     Ok(())
 }
 
-/// Run ONE gateway attempt for a channel: ensure the `deliveries` row
-/// `(inbox_id, channel)` exists, stamp the in-flight retry count, dispatch
-/// through the gateway adapter, and stamp the row terminal on success.
-/// `Err` carries the failure string for retry scheduling.
-#[allow(clippy::too_many_arguments)]
-async fn external_attempt(
+/// Ensure the `(inbox_id, channel)` delivery row exists and stamp ONE
+/// in-flight attempt. Returns `None` when the row is terminal or its retry
+/// budget is spent (a stray from a concurrent pass - nothing to dispatch).
+async fn claim_delivery_row(
     pool: &sqlx::PgPool,
-    inbox_id: uuid::Uuid,
     env_id: uuid::Uuid,
     channel: &str,
-    simulate_failure: bool,
-    gateway_config: &serde_json::Value,
-    rendered_subject: &str,
-    rendered_body: &str,
-) -> Result<(), String> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| format!("delivery row tx: {e}"))?;
+    inbox_id: uuid::Uuid,
+) -> Result<Option<uuid::Uuid>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
         .bind(env_id)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("delivery row context: {e}"))?;
+        .await;
     // Upsert the delivery row - retry passes land on the SAME row the
     // first attempt created (post DESIGN §5 idempotency).
     let ensured = sqlx::query(
@@ -705,8 +781,7 @@ async fn external_attempt(
     .bind(env_id)
     .bind(channel)
     .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| format!("delivery upsert: {e}"))?;
+    .await?;
     let delivery_id: uuid::Uuid = match ensured {
         Some(id) => id.get("id"),
         None => {
@@ -714,96 +789,106 @@ async fn external_attempt(
                 .bind(inbox_id)
                 .bind(channel)
                 .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| format!("delivery row reload: {e}"))?
+                .await?
         }
     };
     let row: sqlx::postgres::PgRow =
         sqlx::query("SELECT retry_count, max_retries, status FROM deliveries WHERE id = $1")
             .bind(delivery_id)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| format!("delivery row read: {e}"))?;
+            .await?;
     let retry_count: i32 = row.get("retry_count");
     let max_retries: i32 = row.get("max_retries");
     let status: String = row.get("status");
-    // A spent budget (or terminal row) means this attempt is a stray from
-    // a concurrent pass - nothing to dispatch; the schedule call settles.
-    if status == "dlq" || retry_count as usize >= retry_budget(max_retries) {
-        let _ = tx.commit().await;
-        return Ok(());
+    if status == "dlq" || status == "sent" || retry_count as usize >= retry_budget(max_retries) {
+        tx.commit().await?;
+        return Ok(None);
     }
-    // Stamp the in-flight attempt: retry_count counts attempts MADE
-    // (1 on the first dispatch) so the failure path can compute the
-    // next step on the curve from it (post DESIGN §10).
+    // Stamp the in-flight attempt: retry_count counts attempts MADE (1 on
+    // the first dispatch) so the failure path computes the next step on the
+    // curve from it (post DESIGN §10).
     let in_flight = retry_count + 1;
     sqlx::query("UPDATE deliveries SET retry_count = $2, status = 'pending' WHERE id = $1")
         .bind(delivery_id)
         .bind(in_flight)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("delivery attempt stamp: {e}"))?;
-    tx.commit()
-        .await
-        .map_err(|e| format!("delivery attempt commit: {e}"))?;
+        .await?;
+    tx.commit().await?;
+    Ok(Some(delivery_id))
+}
 
-    // ── Gateway adapter dispatch (v1: stubs - post DESIGN §10) ──
-    // Stubs log and succeed; `simulate_failure` turns every attempt into
-    // "simulated gateway failure" so the retry curve + DLQ path are
-    // exercisable without a real provider.
-    let dispatched = if simulate_failure {
-        Err("simulated gateway failure".to_string())
-    } else {
-        gateway_dispatch(
-            pool,
-            inbox_id,
-            env_id,
-            channel,
-            gateway_config,
-            rendered_subject,
-            rendered_body,
-        )
-        .await
-    };
+/// Stamp a delivery row terminal (`sent`) with the provider's message id.
+async fn mark_delivery_sent(
+    pool: &sqlx::PgPool,
+    env_id: uuid::Uuid,
+    delivery_id: uuid::Uuid,
+    receipt: &crate::providers::ProviderReceipt,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
+        .bind(env_id)
+        .execute(&mut *tx)
+        .await;
+    sqlx::query(
+        r#"UPDATE deliveries
+              SET status = 'sent', error = NULL, next_retry_at = NULL,
+                  delivered_at = now(), gateway_message_id = $2
+            WHERE id = $1"#,
+    )
+    .bind(delivery_id)
+    .bind(receipt.provider_message_id.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    match dispatched {
-        Ok(()) => {
-            let mut tx = pool
-                .begin()
-                .await
-                .map_err(|e| format!("delivery sent tx: {e}"))?;
-            let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
-                .bind(env_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("delivery sent context: {e}"))?;
-            sqlx::query(
-                r#"UPDATE deliveries
-                      SET status = 'sent', error = NULL, next_retry_at = NULL, delivered_at = now()
-                    WHERE id = $1"#,
-            )
-            .bind(delivery_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("delivery sent stamp: {e}"))?;
-            tx.commit()
-                .await
-                .map_err(|e| format!("delivery sent commit: {e}"))?;
-            Ok(())
+/// Resolve the provider adapter for a gateway row and call it.
+///
+/// Validation failures here (unknown provider for the channel, missing
+/// non-secret config) are PERMANENT: a retry cannot change the gateway row.
+async fn dispatch_to_provider(
+    pool: &sqlx::PgPool,
+    env_id: uuid::Uuid,
+    channel: &str,
+    gateway: &GatewayRow,
+    message: &crate::providers::OutboundMessage,
+) -> Result<crate::providers::ProviderReceipt, crate::providers::ProviderError> {
+    let kind = crate::providers::ProviderKind::parse(channel, &gateway.provider)
+        .map_err(crate::providers::ProviderError::Permanent)?;
+    match kind {
+        crate::providers::ProviderKind::Email8 => {
+            crate::providers_http::email8_send(pool, env_id, &gateway.config, message).await
         }
-        Err(err) => Err(err),
+        crate::providers::ProviderKind::SmtpRelay => {
+            crate::providers_http::smtp_relay_send(env_id, &gateway.config, message).await
+        }
+        crate::providers::ProviderKind::Twilio => {
+            crate::providers_http::twilio_send(env_id, &gateway.config, message).await
+        }
+        crate::providers::ProviderKind::Sns => {
+            crate::providers_http::sns_send(env_id, &gateway.config, message).await
+        }
+        crate::providers::ProviderKind::Sentin8Push => {
+            crate::providers_http::push_send(pool, env_id, message).await
+        }
     }
 }
 
 /// Schedule the next retry from the design backoff curve, or land the
 /// delivery in `post.dlq` with status `dlq` when the retry budget is
 /// exhausted (post DESIGN §10).
+///
+/// `permanent` skips the curve: a provider answered something a retry cannot
+/// change (a rejected recipient, a malformed request), so the delivery goes
+/// straight to the DLQ instead of burning three attempts on it.
 async fn schedule_retry_or_dlq(
     pool: &sqlx::PgPool,
     inbox_id: uuid::Uuid,
     env_id: uuid::Uuid,
     channel: &str,
     err: &str,
+    permanent: bool,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
@@ -821,7 +906,7 @@ async fn schedule_retry_or_dlq(
     let retry_count: i32 = row.get("retry_count");
     let max_retries: i32 = row.get("max_retries");
 
-    if retry_count as usize >= retry_budget(max_retries) {
+    if permanent || retry_count as usize >= retry_budget(max_retries) {
         sqlx::query(
             r#"INSERT INTO dlq (inbox_id, env_id, channel, error, retry_count)
                VALUES ($1, $2, $3, $4, $5)"#,
@@ -842,7 +927,7 @@ async fn schedule_retry_or_dlq(
         .bind(err)
         .execute(&mut *tx)
         .await?;
-        tracing::warn!(message_id = %inbox_id, channel = %channel, retry_count = retry_count, "post: delivery moved to DLQ");
+        tracing::warn!(message_id = %inbox_id, channel = %channel, retry_count = retry_count, permanent, "post: delivery moved to DLQ");
     } else {
         // Next delay: the curve index is the attempts made so far
         // (retry_count) - 1 attempt failed → 5s, 2 → 30s, … (post
@@ -904,8 +989,22 @@ async fn drain_retries(pool: &sqlx::PgPool, batch_size: i64) -> Result<usize, sq
         };
         let category: String = row.get("category");
         let recipient_email: Option<String> = row.get("recipient_email");
+        let metadata: serde_json::Value = row.get("metadata");
+        let recipient_phone: Option<String> =
+            row.try_get("recipient_phone").ok().flatten().or_else(|| {
+                metadata
+                    .get("recipient_phone")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
 
-        if !external_channels(&category, recipient_email.as_deref()).contains(&channel.as_str()) {
+        if !external_channels(
+            &category,
+            recipient_email.as_deref(),
+            recipient_phone.as_deref(),
+        )
+        .contains(&channel.as_str())
+        {
             // Channel no longer applies (recipient data gone between
             // passes): settle the row so the inbox can finalize instead
             // of hot-looping on a dead channel.
@@ -914,114 +1013,142 @@ async fn drain_retries(pool: &sqlx::PgPool, batch_size: i64) -> Result<usize, sq
             continue;
         }
 
-        let simulate_failure = gateway_simulate_failure(pool, env_id).await;
-        let retry_ctx = match retry_delivery_context(pool, inbox_id, env_id).await {
-            Ok(c) => c,
-            Err(e) => return Err(e),
-        };
-        match external_attempt(
-            pool,
+        let rendered = render_delivery_content(pool, inbox_id, env_id, &metadata).await;
+        let recipient_user_id = inbox_field_uuid(pool, inbox_id, env_id, "recipient_user_id").await;
+        let message = crate::providers::OutboundMessage {
             inbox_id,
-            env_id,
-            &channel,
-            simulate_failure,
-            &retry_ctx.0,
-            &retry_ctx.1,
-            &retry_ctx.2,
-        )
-        .await
-        {
-            Ok(()) => {
-                tracing::debug!(message_id = %inbox_id, channel = %channel, "post: delivery retry succeeded");
+            subject: rendered.0,
+            body: rendered.1,
+            body_format: rendered.2,
+            recipient_email: recipient_email.clone(),
+            recipient_phone: recipient_phone.clone(),
+            recipient_user_id,
+            deep_link: metadata
+                .get("deep_link")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        };
+
+        // Retry through the same priority-ordered routes the first attempt
+        // used: primary first, failover on a retryable failure, permanent
+        // settles immediately.
+        let routes = routes_for_channel(pool, env_id, &channel).await?;
+        if routes.is_empty() {
+            settle_skipped_channel(pool, inbox_id, env_id, &channel).await?;
+            finalize_inbox(pool, inbox_id, env_id).await?;
+            continue;
+        }
+        // ONE claim per retry pass (same as the first pass): failover across
+        // routes counts as one attempt.
+        let Some(delivery_id) = claim_delivery_row(pool, env_id, &channel, inbox_id).await? else {
+            finalize_inbox(pool, inbox_id, env_id).await?;
+            continue;
+        };
+        let mut last_error: Option<crate::providers::ProviderError> = None;
+        let mut settled = false;
+        for gateway in &routes {
+            match dispatch_to_provider(pool, env_id, &channel, gateway, &message).await {
+                Ok(receipt) => {
+                    mark_delivery_sent(pool, env_id, delivery_id, &receipt).await?;
+                    tracing::debug!(message_id = %inbox_id, channel = %channel, provider = %gateway.provider, "post: delivery retry succeeded");
+                    settled = true;
+                    break;
+                }
+                Err(err) => {
+                    let retryable = crate::providers::is_retryable(&err);
+                    last_error = Some(err);
+                    if !retryable {
+                        break;
+                    }
+                }
             }
-            Err(err) => schedule_retry_or_dlq(pool, inbox_id, env_id, &channel, &err).await?,
+        }
+        if !settled {
+            if let Some(err) = last_error {
+                let permanent = !crate::providers::is_retryable(&err);
+                let err = err.to_string();
+                schedule_retry_or_dlq(pool, inbox_id, env_id, &channel, &err, permanent).await?;
+            }
         }
         finalize_inbox(pool, inbox_id, env_id).await?;
     }
     Ok(count)
 }
 
-/// The env's first enabled gateway `config` (RLS-scoped; `None` when no
-/// gateway row is visible - post DESIGN §5).
-async fn gateway_config_for_env(
-    pool: &sqlx::PgPool,
-    env_id: uuid::Uuid,
-) -> Result<Option<serde_json::Value>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
-        .bind(env_id)
-        .execute(&mut *tx)
-        .await;
-    let cfg = sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT config FROM gateways WHERE env_id = $1 AND is_enabled = true ORDER BY created_at LIMIT 1",
-    )
-    .bind(env_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(cfg)
-}
-
-/// Retry-pass delivery context: the env's gateway config (empty object
-/// when none is visible) plus the rendered subject/body (row literals as
-/// the fallback) so a retry dispatches through the same adapter path with
-/// the same content as the first attempt.
-async fn retry_delivery_context(
+/// Render the delivery content (subject, body, format) for a message:
+/// the template when `metadata.template_key` is present, else the inbox
+/// row's literals. Reads run under the env's tenant context (FORCE RLS).
+async fn render_delivery_content(
     pool: &sqlx::PgPool,
     inbox_id: uuid::Uuid,
     env_id: uuid::Uuid,
-) -> Result<(serde_json::Value, String, String), sqlx::Error> {
-    let cfg = gateway_config_for_env(pool, env_id)
-        .await
-        .unwrap_or(None)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let rendered = match render_template(pool, env_id, &serde_json::json!({})).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            let row_subject: String = sqlx::query_scalar("SELECT subject FROM inbox WHERE id = $1")
+    metadata: &serde_json::Value,
+) -> (String, String, String) {
+    match render_template(pool, env_id, metadata).await {
+        Ok(Some(rendered)) => (rendered.0, rendered.1, "text".to_string()),
+        _ => {
+            // FORCE RLS: the row is only visible under its env's context.
+            let row = {
+                let mut tx = match pool.begin().await {
+                    Ok(t) => t,
+                    Err(_) => return (String::new(), String::new(), "text".to_string()),
+                };
+                let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
+                    .bind(env_id)
+                    .execute(&mut *tx)
+                    .await;
+                let r = sqlx::query(
+                    "SELECT subject, body, body_format FROM inbox WHERE id = $1 AND env_id = $2",
+                )
                 .bind(inbox_id)
-                .fetch_one(pool)
+                .bind(env_id)
+                .fetch_one(&mut *tx)
                 .await
-                .unwrap_or_default();
-            let row_body: String = sqlx::query_scalar("SELECT body FROM inbox WHERE id = $1")
-                .bind(inbox_id)
-                .fetch_one(pool)
-                .await
-                .unwrap_or_default();
-            (row_subject, row_body)
+                .ok();
+                let _ = tx.commit().await;
+                r
+            };
+            match row {
+                Some(r) => (
+                    r.get::<String, _>("subject"),
+                    r.get::<String, _>("body"),
+                    r.get::<String, _>("body_format"),
+                ),
+                None => (String::new(), String::new(), "text".to_string()),
+            }
         }
-        Err(e) => return Err(e),
-    };
-    Ok((cfg, rendered.0, rendered.1))
+    }
 }
 
-/// Read the `simulate_failure` test seam from the env's first enabled
-/// gateway config (`false` when no gateway row is visible). Runs under
-/// the env's tenant context - a context-free SELECT is silenced by
-/// FORCE RLS (post DESIGN §5).
-async fn gateway_simulate_failure(pool: &sqlx::PgPool, env_id: uuid::Uuid) -> bool {
-    let mut tx = match pool.begin().await {
-        Ok(t) => t,
-        Err(_) => return false,
+/// Read one mailbox-level field from the inbox row under the env's tenant
+/// context (FORCE RLS silences a context-free read).
+async fn inbox_field_uuid(
+    pool: &sqlx::PgPool,
+    inbox_id: uuid::Uuid,
+    env_id: uuid::Uuid,
+    field: &str,
+) -> Option<uuid::Uuid> {
+    let column = match field {
+        "recipient_user_id" => "recipient_user_id",
+        _ => return None,
     };
+    let mut tx = pool.begin().await.ok()?;
     let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
         .bind(env_id)
         .execute(&mut *tx)
-        .await;
-    let cfg = sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT config FROM gateways WHERE env_id = $1 AND is_enabled = true ORDER BY created_at LIMIT 1",
-    )
+        .await
+        .ok()?;
+    let value: Option<uuid::Uuid> = sqlx::query_scalar(&format!(
+        "SELECT {column} FROM inbox WHERE id = $1 AND env_id = $2"
+    ))
+    .bind(inbox_id)
     .bind(env_id)
     .fetch_optional(&mut *tx)
-    .await;
-    tx.commit().await.ok();
-    match cfg {
-        Ok(Some(c)) => c
-            .get("simulate_failure")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        _ => false,
-    }
+    .await
+    .ok()
+    .flatten();
+    let _ = tx.commit().await;
+    value
 }
 
 /// Settle a delivery row whose channel no longer applies (recipient data
@@ -1049,275 +1176,6 @@ async fn settle_skipped_channel(
     .await?;
     tx.commit().await?;
     Ok(())
-}
-
-/// Dispatch through the v1 gateway stubs (log-only, always succeeds).
-/// The per-channel log mirrors the stub dispatch matrix; the real provider
-/// adapters swap in behind the same signature (post DESIGN §10).
-/// Gateway adapter dispatch (POST-4): the email channel rides a real
-/// SMTP relay when the gateway row declares `gateway_url` (an HTTP relay
-/// endpoint - self-hostable, e.g. a local SMTP-to-HTTP bridge); every
-/// other channel (and email without a relay) keeps the stub behavior.
-/// Credentials travel via `secret_ref` (resolved at delivery time, never
-/// logged - post DESIGN §5).
-async fn gateway_dispatch(
-    pool: &sqlx::PgPool,
-    inbox_id: uuid::Uuid,
-    env_id: uuid::Uuid,
-    channel: &str,
-    gateway_config: &serde_json::Value,
-    rendered_subject: &str,
-    rendered_body: &str,
-) -> Result<(), String> {
-    if channel == "email" {
-        if let Some(relay_url) = gateway_config
-            .get("gateway_url")
-            .and_then(|v| v.as_str())
-            .filter(|u| !u.is_empty())
-        {
-            return smtp_relay_dispatch(
-                pool,
-                inbox_id,
-                env_id,
-                relay_url,
-                rendered_subject,
-                rendered_body,
-            )
-            .await;
-        }
-    }
-    gateway_stub_dispatch(pool, inbox_id, env_id, channel).await
-}
-
-/// Real SMTP delivery through the HTTP relay: POST the message to the
-/// configured relay endpoint (the relay owns the SMTP conversation with
-/// the upstream MTA). Auth rides `secret_ref` resolution - the relay's
-/// credential is resolved per-delivery and never logged.
-async fn smtp_relay_dispatch(
-    pool: &sqlx::PgPool,
-    inbox_id: uuid::Uuid,
-    env_id: uuid::Uuid,
-    relay_url: &str,
-    rendered_subject: &str,
-    rendered_body: &str,
-) -> Result<(), String> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| format!("smtp relay tx: {e}"))?;
-    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
-        .bind(env_id)
-        .execute(&mut *tx)
-        .await;
-    let row = sqlx::query(
-        r#"SELECT subject, body, metadata, recipient_email
-             FROM inbox WHERE id = $1"#,
-    )
-    .bind(inbox_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| format!("smtp relay inbox read: {e}"));
-    let row = match row {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
-    };
-    tx.commit()
-        .await
-        .map_err(|e| format!("smtp relay commit: {e}"))?;
-    let row = match row {
-        Some(r) => r,
-        None => return Err("inbox row vanished".to_string()),
-    };
-    let row_subject: String = row.get("subject");
-    let row_body: String = row.get("body");
-    // The rendered copy from POST-7 template rendering wins when present;
-    // the row's literal subject/body is the fallback.
-    let subject = if rendered_subject.is_empty() {
-        row_subject
-    } else {
-        rendered_subject.to_string()
-    };
-    let body = if rendered_body.is_empty() {
-        row_body
-    } else {
-        rendered_body.to_string()
-    };
-    let email: Option<String> = row.get("recipient_email");
-    let Some(to) = email.filter(|e| !e.is_empty()) else {
-        return Err("smtp relay: no recipient_email on the inbox row".to_string());
-    };
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("smtp relay client: {e}"))?;
-    let resp = client
-        .post(relay_url)
-        .json(&serde_json::json!({
-            "to": to,
-            "subject": subject,
-            "text": body,
-            "message_id": inbox_id,
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("smtp relay call failed: {e}"))?;
-    let status = resp.status();
-    if status.is_success() {
-        tracing::info!(message_id = %inbox_id, to = %to, "post: SMTP relay accepted delivery");
-        Ok(())
-    } else {
-        Err(format!("smtp relay rejected: {status}"))
-    }
-}
-
-async fn gateway_stub_dispatch(
-    pool: &sqlx::PgPool,
-    inbox_id: uuid::Uuid,
-    env_id: uuid::Uuid,
-    channel: &str,
-) -> Result<(), String> {
-    let mut tx = pool.begin().await.map_err(|e| format!("stub tx: {e}"))?;
-    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
-        .bind(env_id)
-        .execute(&mut *tx)
-        .await;
-    let row = sqlx::query(
-        r#"SELECT subject, body, metadata, recipient_user_id, recipient_email
-             FROM inbox WHERE id = $1"#,
-    )
-    .bind(inbox_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| format!("stub inbox read: {e}"));
-    let row = match row {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
-    };
-    tx.commit().await.map_err(|e| format!("stub commit: {e}"))?;
-    let row = match row {
-        Some(r) => r,
-        None => return Err("inbox row vanished".to_string()),
-    };
-    let subject: String = row.get("subject");
-    let body: String = row.get("body");
-    let metadata: serde_json::Value = row.get("metadata");
-    let user_id: Option<uuid::Uuid> = row.get("recipient_user_id");
-    let email: Option<String> = row.get("recipient_email");
-
-    match channel {
-        "email" => {
-            tracing::info!(message_id = %inbox_id, to = email.as_deref().unwrap_or(""), subject = %subject, "email gateway stub: would send email");
-        }
-        "sms" => {
-            if let Some(phone) = metadata.get("recipient_phone").and_then(|v| v.as_str()) {
-                tracing::info!(message_id = %inbox_id, to = phone, body = %body, "sms gateway stub: would send SMS");
-            }
-        }
-        "push" => {
-            // The push channel is a real adapter, not a stub (push DESIGN.md
-            // section 1.3). Sentin8:Push owns the device registry and decides
-            // between the live SSE stream, a device-push provider, and retained
-            // backlog; Post only states who the notification is for and what it
-            // says.
-            let Some(recipient) = user_id else {
-                return Err("push channel: inbox row has no recipient_user_id".to_string());
-            };
-            deliver_push(
-                pool,
-                env_id,
-                recipient,
-                inbox_id,
-                &subject,
-                &body,
-                metadata.get("deep_link").and_then(|v| v.as_str()),
-            )
-            .await?;
-        }
-        "web_push" => {
-            tracing::info!(message_id = %inbox_id, user_id = ?user_id, "web push gateway stub: would send web push");
-        }
-        "mail" => {
-            tracing::info!(message_id = %inbox_id, "mail gateway stub: would store letter to Sentin8:Storage");
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Forward a notification to Sentin8:Push.
-///
-/// The call is M2M with the `post-push` CERTIFICATE as the identity, following
-/// the same pattern as the BFF's post pusher: ensure the workload certificate
-/// once, build ONE cert-presenting client, and reuse it. No token is minted,
-/// because the user did not initiate this operation.
-///
-/// A failure is returned to the caller so Post's own retry record covers it. The
-/// two layers are independent and both idempotent, keyed on the inbox row id.
-async fn deliver_push(
-    pool: &sqlx::PgPool,
-    env_id: uuid::Uuid,
-    recipient_user_id: uuid::Uuid,
-    inbox_id: uuid::Uuid,
-    subject: &str,
-    body: &str,
-    deep_link: Option<&str>,
-) -> Result<(), String> {
-    let cfg = sentin8::config::Sentin8Config::from_env();
-    let base = cfg.platform_service_url(pool, "sentin8:push").await;
-
-    // The `post-push` workload pair is what the M2M grant in push's
-    // registration authorises; minting retries while Acme comes up, and a
-    // failure here is retryable by Post's relay rather than fatal.
-    let cert = sentin8::auth::m2m::ensure_workload_certificate(
-        &cfg.sentin8_auth_issuer(),
-        "post-push",
-        &sentin8::auth::m2m::platform_ca_path(),
-    )
-    .await
-    .map_err(|e| format!("push workload certificate: {e}"))?;
-
-    let mtls = sentin8::middleware::mtls::MtlsConfig::new(
-        &cert.ca_cert_path,
-        &cert.cert_path,
-        &cert.key_path,
-    );
-    let client = sentin8::middleware::mtls::build_mtls_client(&mtls)
-        .map_err(|e| format!("push mTLS client: {e}"))?;
-
-    let resp = client
-        .post(format!("{base}/v1/deliver"))
-        // The platform tenancy contract: push resolves the tenant from the
-        // request, not from the platform-plane Host mapping (the SYSTEM env).
-        .header("x-sentin8-target-env-id", env_id.to_string())
-        .json(&serde_json::json!({
-            "user_id": recipient_user_id.to_string(),
-            "notification_id": inbox_id.to_string(),
-            // The inbox row id is the natural idempotency key: the relay may
-            // deliver the same row twice, and push must not double-notify.
-            "idempotency_key": inbox_id.to_string(),
-            "title": subject,
-            "body": body,
-            "deep_link": deep_link,
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("push deliver call failed: {e}"))?;
-
-    let status = resp.status();
-    if status.is_success() {
-        tracing::info!(message_id = %inbox_id, "post: push adapter accepted delivery");
-        Ok(())
-    } else {
-        let detail = resp.text().await.unwrap_or_default();
-        Err(format!("push deliver rejected: {status} {detail}"))
-    }
 }
 
 #[cfg(test)]
@@ -1349,23 +1207,35 @@ mod tests {
         assert_eq!(retry_budget(-2), 0); // defensive: negative → no budget
     }
 
-    /// External-channel dispatch matrix (stub parity with the
-    /// tests/integration.rs mirror).
+    /// External-channel dispatch matrix (mirrors tests/integration.rs).
     #[test]
     fn external_channels_matrix() {
-        assert_eq!(external_channels("info", Some("u@e.com")), vec!["email"]);
-        assert!(external_channels("info", Some("")).is_empty());
-        assert!(external_channels("info", None).is_empty());
         assert_eq!(
-            external_channels("security", None),
+            external_channels("info", Some("u@e.com"), None),
+            vec!["email"]
+        );
+        assert!(external_channels("info", Some(""), None).is_empty());
+        assert!(external_channels("info", None, None).is_empty());
+        assert_eq!(
+            external_channels("info", None, Some("+15551234567")),
+            vec!["sms"]
+        );
+        // Empty phone must not fire the sms channel.
+        assert!(external_channels("info", None, Some("")).is_empty());
+        assert_eq!(
+            external_channels("security", None, None),
             vec!["push", "web_push"]
         );
-        assert_eq!(external_channels("transaction", None), vec!["push"]);
-        assert_eq!(external_channels("statement", None), vec!["mail"]);
-        assert_eq!(external_channels("letter", None), vec!["mail"]);
+        assert_eq!(external_channels("transaction", None, None), vec!["push"]);
+        assert_eq!(external_channels("statement", None, None), vec!["mail"]);
+        assert_eq!(external_channels("letter", None, None), vec!["mail"]);
         assert_eq!(
-            external_channels("security", Some("a@b.c")),
+            external_channels("security", Some("a@b.c"), None),
             vec!["email", "push", "web_push"]
+        );
+        assert_eq!(
+            external_channels("security", Some("a@b.c"), Some("+15551234567")),
+            vec!["email", "sms", "push", "web_push"]
         );
     }
 }
