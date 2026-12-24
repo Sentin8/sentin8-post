@@ -119,6 +119,9 @@ pub enum ProviderKind {
     /// SMS through VoIP.ms (`POST /api/v1/rest.php`, `method=sendSMS` or
     /// `sendMMS` for a body above the 160-character single-SMS ceiling).
     VoipMs,
+    /// SMS through Sentin8:SMS - a self-hosted GSM modem owned by the
+    /// environment (`POST /v1/send`).
+    Sentin8Sms,
     /// Device push through Sentin8:Push (`POST /v1/deliver`).
     Sentin8Push,
 }
@@ -133,12 +136,13 @@ impl ProviderKind {
             ("sms", "twilio") => Ok(Self::Twilio),
             ("sms", "sns") => Ok(Self::Sns),
             ("sms", "voip.ms") => Ok(Self::VoipMs),
+            ("sms", "sentin8:sms") => Ok(Self::Sentin8Sms),
             ("push" | "web_push", "sentin8:push") => Ok(Self::Sentin8Push),
             ("email", other) => Err(format!(
                 "unsupported email provider {other:?} (expected email8 or smtp_relay)"
             )),
             ("sms", other) => Err(format!(
-                "unsupported sms provider {other:?} (expected twilio, sns or voip.ms)"
+                "unsupported sms provider {other:?} (expected twilio, sns, voip.ms or sentin8:sms)"
             )),
             ("push" | "web_push", other) => Err(format!(
                 "unsupported push provider {other:?} (expected sentin8:push)"
@@ -155,6 +159,7 @@ impl ProviderKind {
             Self::Twilio => "twilio",
             Self::Sns => "sns",
             Self::VoipMs => "voip.ms",
+            Self::Sentin8Sms => "sentin8:sms",
             Self::Sentin8Push => "sentin8:push",
         }
     }
@@ -163,7 +168,7 @@ impl ProviderKind {
     pub fn for_channel(channel: &str) -> &'static [&'static str] {
         match channel {
             "email" => &["email8", "smtp_relay"],
-            "sms" => &["twilio", "sns", "voip.ms"],
+            "sms" => &["twilio", "sns", "voip.ms", "sentin8:sms"],
             "push" | "web_push" => &["sentin8:push"],
             _ => &[],
         }
@@ -220,6 +225,10 @@ mod tests {
         assert_eq!(
             ProviderKind::parse("sms", "voip.ms").unwrap(),
             ProviderKind::VoipMs
+        );
+        assert_eq!(
+            ProviderKind::parse("sms", "sentin8:sms").unwrap(),
+            ProviderKind::Sentin8Sms
         );
         assert_eq!(
             ProviderKind::parse("push", "sentin8:push").unwrap(),

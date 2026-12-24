@@ -155,6 +155,13 @@ const M2M_GRANTS: &[sentin8::registration::M2mGrant] = &[
         workload: "post-push",
         scopes: &["sentin8:push:deliver:write"],
     },
+    // The sms channel adapter (sms DESIGN.md section 1.3): Post forwards a
+    // message to Sentin8:SMS with the `post-sms` certificate as identity, so
+    // this workload needs sms's message-send scope.
+    sentin8::registration::M2mGrant {
+        workload: "post-sms",
+        scopes: &["sentin8:sms:message:send"],
+    },
     // The email channel adapter (email8-mta DESIGN.md §4.1): Post hands a
     // transactional email to Email8:Mta's `POST /v1/send` with the
     // `post-email8` certificate as identity. Deliberately the granular

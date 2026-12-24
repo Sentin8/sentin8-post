@@ -548,6 +548,54 @@ pub async fn smtp_relay_send(
     })
 }
 
+// ── Sentin8:SMS ──────────────────────────────────────────────────────────
+
+/// Forward one SMS to Sentin8:SMS (`POST /v1/send`).
+///
+/// The `post-sms` workload certificate is the identity; SMS owns the modem
+/// registry, encoding, and queue. The response is 202 enqueue-only, so the
+/// inbox relay settles the delivery at once - the SMS worker's own retry
+/// curve and events carry the rest. Failure typing comes from the HTTP
+/// status (same taxonomy).
+pub async fn sms_send(
+    pool: &sqlx::PgPool,
+    env_id: uuid::Uuid,
+    msg: &OutboundMessage,
+) -> Result<ProviderReceipt, ProviderError> {
+    let to = msg
+        .recipient_phone
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| ProviderError::Permanent("sms: inbox row has no recipient_phone".into()))?;
+    let cfg = sentin8::config::Sentin8Config::from_env();
+    let base = cfg.platform_service_url(pool, "sentin8:sms").await;
+    let client = workload_mtls_client("post-sms")
+        .await
+        .map_err(ProviderError::Credential)?;
+    let resp = client
+        .post(format!("{base}/v1/send"))
+        .header("x-sentin8-target-env-id", env_id.to_string())
+        .json(&serde_json::json!({
+            "to": to,
+            "body": msg.body,
+            "idempotency_key": msg.inbox_id.to_string(),
+        }))
+        .send()
+        .await
+        .map_err(|e| ProviderError::Retryable(format!("sms transport: {e}")))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if let Some(err) = classify_status(status, &text) {
+        return Err(err);
+    }
+    let message_id = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(str::to_string));
+    Ok(ProviderReceipt {
+        provider_message_id: message_id,
+    })
+}
+
 // ── Sentin8:Push ─────────────────────────────────────────────────────────
 
 /// Forward one notification to Sentin8:Push (`POST /v1/deliver`).

@@ -34,7 +34,7 @@ graph TD
         API["/v1/send · /v1/messages · /v1/dlq · /v1/gateways"]
         REL["inbox_relay<br/>LISTEN post_inbox_changed · batch 50 · 5s poll"]
         VIEW["view channel (always)"]
-        GW["provider adapters (email8/smtp_relay/twilio/sns/voip.ms/push)"]
+        GW["provider adapters (email8/smtp_relay/twilio/sns/voip.ms/sentin8:sms/push)"]
         SEC["secret_ref resolution"]
         I[("post.inbox")]
         DL[("post.deliveries")]
@@ -116,7 +116,7 @@ sequenceDiagram
     participant R as inbox_relay
     participant D as post.deliveries
     participant B as BusClient
-    participant G as Provider adapter (email8 / twilio / sns / voip.ms / push)
+    participant G as Provider adapter (email8 / twilio / sns / voip.ms / sentin8:sms / push)
 
     P->>I: INSERT (same tx as domain change)<br/>stream_family = token sub
     Note over I: AFTER INSERT → pg_notify post_inbox_changed
@@ -313,6 +313,7 @@ provider` seam (`src/providers.rs`, `src/providers_http.rs`).
 | `sms` | `twilio` | `POST /2010-04-01/Accounts/{sid}/Messages.json` (Basic auth) | `auth_token_ref` |
 | `sms` | `sns` | AWS SigV4 `Publish` (`PhoneNumber`) | `secret_key_ref` (optional `session_token_ref`) |
 | `sms` | `voip.ms` | `POST https://voip.ms/api/v1/rest.php` (`method=sendSMS` / `sendMMS`, form body) | `api_password_ref` |
+| `sms` | `sentin8:sms` | `POST {sms}/v1/send` (M2M workload cert) | workload cert, no secret |
 | `push`, `web_push` | `sentin8:push` | `POST {push}/v1/deliver` (M2M `post-push` workload cert) | none - certificate |
 
 ```mermaid
@@ -326,6 +327,7 @@ flowchart TD
     GS -->|"provider=twilio"| TW["Twilio Messages API<br/>auth_token_ref"]
     GS -->|"provider=sns"| SNS["SNS Publish (SigV4)<br/>secret_key_ref"]
     GS -->|"provider=voip.ms"| VM["VoIP.ms REST sendSMS / sendMMS<br/>api_password_ref"]
+    GS -->|"provider=sentin8:sms"| SMS["Sentin8:SMS POST /v1/send<br/>post-sms cert, self-hosted modem"]
     GP -->|"provider=sentin8:push"| PU["POST /v1/deliver<br/>M2M post-push cert"]
     E8 & SR & TW & SNS & VM & PU --> R{"ProviderError"}
     R -->|"Retryable (429 / 5xx / transport)"| F{"more routes?"}
@@ -509,7 +511,7 @@ flowchart TD
   startup before entering the listen loop.
 - **External-channel failures** ride the adapter seam: every channel
   dispatches through its configured provider (`email8` / `smtp_relay` /
-  `twilio` / `sns` / `voip.ms` / `sentin8:push`, §4.1). A retryable failure follows
+  `twilio` / `sns` / `voip.ms` / `sentin8:sms` / `sentin8:push`, §4.1). A retryable failure follows
   the backoff curve (1s → 5s → 30s → 2m → 10m) and fails over to the next
   route when one is configured; a permanent failure lands the delivery in
   the DLQ immediately. `simulate_failure` in a gateway config turns every
