@@ -3,6 +3,14 @@
 # SPDX-FileCopyrightText: Copyright Contributors to the Sentin8:Post
 # SPDX-License-Identifier: Apache-2.0
 
+# sentin8-post - one repo, one cargo workspace: the service binary + its
+# SDK mini-facade (SDD 3.1). The facade re-exports the client/contracts
+# crates; consumers pin this repo git tag post-sdk-vX.Y.Z.
+
+[workspace]
+resolver = "2"
+members = [".", "sdk/crates/post-contracts", "sdk/crates/post-client", "sdk/facade"]
+
 [package]
 name = "sentin8-post"
 version = "1.0.0"
@@ -21,12 +29,12 @@ name = "sentin8_post_server"
 path = "src/lib.rs"
 
 [dependencies]
-# THE SDK pin (RS 2.3) - the only cross-repo dependency. It carries the
-# shared library workspace (core/identity/tls/bus/shield/shell) behind the
-# `sentin8` facade. Post has no service SDK mini-facade yet: consumers call
-# its HTTP API (POST /v1/send, GET /v1/messages) with a post-* workload
-# certificate, so there is no post-client/contracts crate to import.
+# THE SDK pin (RS 2.3) - the shared library workspace behind the `sentin8`
+# facade. The service's own wire types (send/list/read/DLQ request and
+# response bodies) come from its SDK facade so the served DTOs and the
+# client's types are one definition (post DESIGN §4.2).
 sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.10" }
+sentin8-post-sdk = { path = "sdk/facade" }
 
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
@@ -51,6 +59,33 @@ sentin8-secrets-sdk = { git = "https://github.com/Sentin8/sentin8-secrets", tag 
 hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+repository = "https://github.com/Sentin8/sentin8-post"
+
+[workspace.dependencies]
+# Versions mirror the SDK workspace (sentin8-sdk/Cargo.toml) - kept in
+# sync by the owner repo's bumps.
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls-native-roots-no-provider"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+
+# Shared-plane leaf crates resolve through the SDK git pin - a git-pinned
+# workspace exports every member crate under the same source (SDD §3.1).
+sentin8-middleware = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.10" }
+sentin8-tls = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.10" }
+sentin8-post-contracts = { path = "sdk/crates/post-contracts" }
+sentin8-post-client = { path = "sdk/crates/post-client" }
+sentin8-post-sdk = { path = "sdk/facade" }
 
 # Dev-tree SDK override (temporary local iteration) - resolve the SDK from
 # the sibling checkout so cross-crate changes are testable before a tag.

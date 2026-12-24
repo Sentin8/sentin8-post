@@ -57,6 +57,13 @@ use crate::handlers;
     components(schemas(
         handlers::ListMessagesQuery,
         handlers::MessageSummary,
+        handlers::MessageDetail,
+        handlers::MessageContent,
+        handlers::MarkReadResponse,
+        handlers::DeliveryAttempt,
+        handlers::DlqEntry,
+        handlers::SendMessageRequest,
+        handlers::SendMessageResponse,
         handlers::CreateGatewayRequest,
     )),
     security(),

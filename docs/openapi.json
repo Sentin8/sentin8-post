@@ -2036,6 +2036,121 @@
           }
         ]
       },
+      "DeliveryAttempt": {
+        "type": "object",
+        "description": "One delivery attempt for a message.",
+        "required": [
+          "id",
+          "channel",
+          "status",
+          "retry_count",
+          "created_at"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "Channel: `view` | `email` | `sms` | `push` | `web_push` | `mail`."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation time."
+          },
+          "delivered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Delivery time."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last error, when the attempt failed."
+          },
+          "gateway_message_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's own message id, when it answered one."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Delivery row id."
+          },
+          "retry_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempts made so far."
+          },
+          "status": {
+            "type": "string",
+            "description": "Status: `pending` | `sent` | `delivered` | `failed` | `dlq`."
+          }
+        }
+      },
+      "DlqEntry": {
+        "type": "object",
+        "description": "One dead-lettered delivery as `GET /v1/dlq` returns it.",
+        "required": [
+          "id",
+          "inbox_id",
+          "channel",
+          "error",
+          "retry_count",
+          "subject",
+          "message_type",
+          "stream_family",
+          "created_at"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "The delivery channel."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation time."
+          },
+          "error": {
+            "type": "string",
+            "description": "Last error."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "DLQ row id."
+          },
+          "inbox_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The inbox row the delivery belongs to."
+          },
+          "message_type": {
+            "type": "string",
+            "description": "Message type of the message."
+          },
+          "retry_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Retries spent before the row landed in the DLQ."
+          },
+          "stream_family": {
+            "type": "string",
+            "description": "Producer identity of the message."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Subject of the message."
+          }
+        }
+      },
       "FieldCondition": {
         "type": "object",
         "description": "A visibility condition for a form field.",
@@ -2175,7 +2290,7 @@
       },
       "ListMessagesQuery": {
         "type": "object",
-        "description": "The listmessagesquery type.",
+        "description": "`GET /v1/messages` query parameters.",
         "properties": {
           "limit": {
             "type": [
@@ -2183,35 +2298,35 @@
               "null"
             ],
             "format": "int64",
-            "description": "The limit."
+            "description": "Maximum rows to return (server caps at 500)."
           },
           "message_type": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The message type."
+            "description": "Filter by message type."
           },
           "mine": {
             "type": [
               "boolean",
               "null"
             ],
-            "description": "When `mine=true`, filter to messages where `recipient_user_id` matches\nthe caller's Auth user UUID. Used by customer-facing apps (eBank) so\nusers only see their own messages, not all org/env messages.\nThe mine."
+            "description": "Only the caller's own messages (`recipient_user_id` match)."
           },
           "status": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The status."
+            "description": "Filter by status."
           },
           "unread": {
             "type": [
               "boolean",
               "null"
             ],
-            "description": "When `unread=true`, filter to messages where `read_at IS NULL`.\nThe unread."
+            "description": "Only unread messages (`read_at IS NULL`)."
           }
         }
       },
@@ -2257,9 +2372,172 @@
           }
         }
       },
+      "MarkReadResponse": {
+        "type": "object",
+        "description": "`POST /v1/messages/{id}/read` response body.",
+        "required": [
+          "id",
+          "read"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Message id."
+          },
+          "read": {
+            "type": "boolean",
+            "description": "Always `true` (mark-read is idempotent)."
+          }
+        }
+      },
+      "MessageContent": {
+        "type": "object",
+        "description": "`GET /v1/messages/{id}/content` response body.",
+        "required": [
+          "subject",
+          "body",
+          "body_format"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "Message body."
+          },
+          "body_format": {
+            "type": "string",
+            "description": "Body format."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Subject line."
+          }
+        }
+      },
+      "MessageDetail": {
+        "type": "object",
+        "description": "`GET /v1/messages/{id}` response body.",
+        "required": [
+          "id",
+          "stream_family",
+          "message_type",
+          "category",
+          "priority",
+          "subject",
+          "body",
+          "body_format",
+          "metadata",
+          "delivered",
+          "read",
+          "created_at"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "Message body."
+          },
+          "body_format": {
+            "type": "string",
+            "description": "Body format."
+          },
+          "category": {
+            "type": "string",
+            "description": "Category."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Creation time."
+          },
+          "delivered": {
+            "type": "boolean",
+            "description": "Whether the row has been delivered."
+          },
+          "delivered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Delivery time."
+          },
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeliveryAttempt"
+            },
+            "description": "Every delivery attempt for this message."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Message id."
+          },
+          "message_type": {
+            "type": "string",
+            "description": "Message type."
+          },
+          "metadata": {
+            "description": "Producer metadata."
+          },
+          "priority": {
+            "type": "string",
+            "description": "Priority."
+          },
+          "read": {
+            "type": "boolean",
+            "description": "Whether the recipient has read the message."
+          },
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Read time."
+          },
+          "recipient_device_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recipient device token, when addressed to one."
+          },
+          "recipient_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recipient email address, when addressed to one."
+          },
+          "recipient_phone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recipient phone number, when addressed to one."
+          },
+          "recipient_user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Recipient user, when addressed to one."
+          },
+          "stream_family": {
+            "type": "string",
+            "description": "Producer identity the row belongs to."
+          },
+          "subject": {
+            "type": "string",
+            "description": "Subject line."
+          }
+        }
+      },
       "MessageSummary": {
         "type": "object",
-        "description": "The messagesummary type.",
+        "description": "One message row as `GET /v1/messages` returns it.",
         "required": [
           "id",
           "stream_family",
@@ -2274,16 +2552,16 @@
         "properties": {
           "category": {
             "type": "string",
-            "description": "The category."
+            "description": "Category."
           },
           "created_at": {
             "type": "string",
             "format": "date-time",
-            "description": "created time."
+            "description": "Creation time."
           },
           "delivered": {
             "type": "boolean",
-            "description": "The delivered."
+            "description": "Whether the row has been delivered."
           },
           "delivered_at": {
             "type": [
@@ -2291,27 +2569,27 @@
               "null"
             ],
             "format": "date-time",
-            "description": "The delivered at."
+            "description": "Delivery time."
           },
           "id": {
             "type": "string",
             "format": "uuid",
-            "description": "Identifier."
+            "description": "Message id."
           },
           "message_type": {
             "type": "string",
-            "description": "The message type."
+            "description": "Message type."
           },
           "metadata": {
-            "description": "Producer metadata. ACTIONABLE notifications (the CIBA approval\nrequest) carry their decision data here - the customer app renders\nthe approve panel straight from the LIST, without opening the\ndetail first. Omitting it made the request appear in the inbox as\nan unread subject line the customer could not act on."
+            "description": "Producer metadata."
           },
           "priority": {
             "type": "string",
-            "description": "The priority."
+            "description": "Priority."
           },
           "read": {
             "type": "boolean",
-            "description": "The read."
+            "description": "Whether the recipient has read the message."
           },
           "read_at": {
             "type": [
@@ -2319,14 +2597,14 @@
               "null"
             ],
             "format": "date-time",
-            "description": "The read at."
+            "description": "Read time."
           },
           "recipient_email": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The recipient email."
+            "description": "Recipient email address, when addressed to one."
           },
           "recipient_user_id": {
             "type": [
@@ -2334,15 +2612,15 @@
               "null"
             ],
             "format": "uuid",
-            "description": "recipient user identifier."
+            "description": "Recipient user, when addressed to one."
           },
           "stream_family": {
             "type": "string",
-            "description": "The stream family."
+            "description": "Producer identity the row belongs to."
           },
           "subject": {
             "type": "string",
-            "description": "The subject."
+            "description": "Subject line."
           }
         }
       },
@@ -3233,7 +3511,7 @@
       },
       "SendMessageRequest": {
         "type": "object",
-        "description": "Request body for sendmessage.",
+        "description": "`POST /v1/send` request body.",
         "required": [
           "message_type",
           "subject",
@@ -3242,21 +3520,21 @@
         "properties": {
           "body": {
             "type": "string",
-            "description": "The body."
+            "description": "Message body."
           },
           "body_format": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The body format."
+            "description": "Body format: `text` | `html` | `markdown`."
           },
           "category": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The category."
+            "description": "Delivery category: `transaction` | `security` | `marketing` | `system`."
           },
           "env_id": {
             "type": [
@@ -3264,28 +3542,42 @@
               "null"
             ],
             "format": "uuid",
-            "description": "Target tenant, for a cross-tenant platform pusher only.\n\nIgnored unless the caller is a certificate-authenticated platform\nworkload with `sentin8:post:write`; a bearer caller always writes to\nits own env. See `resolve_message_env`."
+            "description": "Target tenant, for a cross-tenant platform pusher only.\n\nIgnored unless the caller is a certificate-authenticated platform\nworkload with `sentin8:post:write`; a bearer caller always writes to\nits own env. When absent, the caller's env is used."
           },
           "message_type": {
             "type": "string",
-            "description": "The message type."
+            "description": "Message type identifier (`{producer}:{resource}:{event}` convention)."
           },
           "metadata": {
-            "description": "The metadata."
+            "description": "Producer metadata (template key, deep link, decision data)."
           },
           "priority": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The priority."
+            "description": "Priority: `low` | `normal` | `high`."
+          },
+          "recipient_device_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recipient device token (drives the push channel)."
           },
           "recipient_email": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The recipient email."
+            "description": "Recipient email address (drives the email channel)."
+          },
+          "recipient_phone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recipient phone number, E.164 (drives the sms channel)."
           },
           "recipient_user_id": {
             "type": [
@@ -3293,17 +3585,17 @@
               "null"
             ],
             "format": "uuid",
-            "description": "recipient user identifier."
+            "description": "Recipient user (drives the View channel and the push payload)."
           },
           "subject": {
             "type": "string",
-            "description": "The subject."
+            "description": "Subject line."
           }
         }
       },
       "SendMessageResponse": {
         "type": "object",
-        "description": "Response payload for sendmessage.",
+        "description": "`POST /v1/send` response body.",
         "required": [
           "id",
           "env_id",
@@ -3313,16 +3605,16 @@
           "env_id": {
             "type": "string",
             "format": "uuid",
-            "description": "env identifier."
+            "description": "The tenant the row was written to."
           },
           "id": {
             "type": "string",
             "format": "uuid",
-            "description": "Identifier."
+            "description": "The queued inbox row id."
           },
           "status": {
             "type": "string",
-            "description": "The status."
+            "description": "Queue status (`queued`)."
           }
         }
       },

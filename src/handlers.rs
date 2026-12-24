@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::Row;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -60,69 +60,14 @@ pub async fn health(State(_state): State<AppState>) -> Json<serde_json::Value> {
 
 // ── Messages ───────────────────────────────────────────────────────────
 
-#[derive(Deserialize, ToSchema)]
-/// The listmessagesquery type.
-pub struct ListMessagesQuery {
-    #[allow(dead_code)]
-    #[serde(default)]
-    /// The message type.
-    pub message_type: Option<String>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    /// The status.
-    pub status: Option<String>,
-    #[serde(default)]
-    /// The limit.
-    pub limit: Option<i64>,
-    /// When `mine=true`, filter to messages where `recipient_user_id` matches
-    /// the caller's Auth user UUID. Used by customer-facing apps (eBank) so
-    /// users only see their own messages, not all org/env messages.
-    #[serde(default)]
-    /// The mine.
-    pub mine: Option<bool>,
-    /// When `unread=true`, filter to messages where `read_at IS NULL`.
-    #[serde(default)]
-    /// The unread.
-    pub unread: Option<bool>,
-}
-
-#[derive(Serialize, ToSchema)]
-/// The messagesummary type.
-pub struct MessageSummary {
-    /// Identifier.
-    pub id: Uuid,
-    /// The stream family.
-    pub stream_family: String,
-    /// The message type.
-    pub message_type: String,
-    /// The category.
-    pub category: String,
-    /// The priority.
-    pub priority: String,
-    /// recipient user identifier.
-    pub recipient_user_id: Option<Uuid>,
-    /// The recipient email.
-    pub recipient_email: Option<String>,
-    /// The subject.
-    pub subject: String,
-    /// The delivered.
-    pub delivered: bool,
-    /// The delivered at.
-    pub delivered_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// The read.
-    pub read: bool,
-    /// The read at.
-    pub read_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Producer metadata. ACTIONABLE notifications (the CIBA approval
-    /// request) carry their decision data here - the customer app renders
-    /// the approve panel straight from the LIST, without opening the
-    /// detail first. Omitting it made the request appear in the inbox as
-    /// an unread subject line the customer could not act on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-    /// created time.
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
+// Wire types live in the service SDK contracts crate (`sdk/crates/
+// post-contracts`) so the served DTOs and the client's payload are ONE
+// definition (post DESIGN §4.2). Re-exported here so every handler and the
+// OpenAPI `components(schemas(...))` refer to the same types.
+pub use sentin8_post_sdk::contracts::{
+    DeliveryAttempt, DlqEntry, ListMessagesQuery, MarkReadResponse, MessageContent, MessageDetail,
+    MessageSummary, SendMessageRequest, SendMessageResponse,
+};
 
 /// `GET /v1/messages` - list messages in the caller's org/env.
 #[utoipa::path(
@@ -195,8 +140,9 @@ pub async fn send_message(
     let row: (uuid::Uuid,) = sqlx::query_as(
         r#"INSERT INTO inbox
            (env_id, stream_family, message_type, category, priority,
-            recipient_user_id, recipient_email, subject, body, body_format, metadata)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            recipient_user_id, recipient_email, recipient_phone,
+            recipient_device_token, subject, body, body_format, metadata)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
            RETURNING id"#,
     )
     .bind(env_id)
@@ -206,6 +152,10 @@ pub async fn send_message(
     .bind(req.priority.as_deref().unwrap_or("normal"))
     .bind(req.recipient_user_id)
     .bind(&req.recipient_email)
+    // Every recipient column is written verbatim so the sms and device-token
+    // channels are addressable through the public send API (post DESIGN §4.2).
+    .bind(&req.recipient_phone)
+    .bind(&req.recipient_device_token)
     .bind(&req.subject)
     .bind(&req.body)
     .bind(req.body_format.as_deref().unwrap_or("text"))
@@ -258,51 +208,6 @@ fn resolve_message_env(
         }
     }
     a.env_id()
-}
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-/// Request body for sendmessage.
-pub struct SendMessageRequest {
-    /// The message type.
-    pub message_type: String,
-    /// The category.
-    pub category: Option<String>,
-    /// The priority.
-    pub priority: Option<String>,
-    /// recipient user identifier.
-    pub recipient_user_id: Option<uuid::Uuid>,
-    /// The recipient email.
-    pub recipient_email: Option<String>,
-    /// The subject.
-    pub subject: String,
-    /// The body.
-    pub body: String,
-    /// The body format.
-    pub body_format: Option<String>,
-    /// Target tenant, for a cross-tenant platform pusher only.
-    ///
-    /// Ignored unless the caller is a certificate-authenticated platform
-    /// workload with `sentin8:post:write`; a bearer caller always writes to
-    /// its own env. See `resolve_message_env`.
-    pub env_id: Option<uuid::Uuid>,
-    #[serde(default = "default_metadata")]
-    /// The metadata.
-    pub metadata: serde_json::Value,
-}
-
-fn default_metadata() -> serde_json::Value {
-    serde_json::json!({})
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-/// Response payload for sendmessage.
-pub struct SendMessageResponse {
-    /// Identifier.
-    pub id: uuid::Uuid,
-    /// env identifier.
-    pub env_id: uuid::Uuid,
-    /// The status.
-    pub status: String,
 }
 
 #[utoipa::path(
@@ -437,7 +342,7 @@ pub async fn get_message(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<MessageDetail>, (StatusCode, String)> {
     let a = auth::verify_cert_or_token(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require_policy(
         &state.policy,
@@ -458,7 +363,7 @@ pub async fn get_message(
     let row = sqlx::query(
         r#"SELECT id, stream_family, message_type, category, priority,
                   recipient_user_id, recipient_email, recipient_phone,
-                  subject, body, body_format, metadata,
+                  recipient_device_token, subject, body, body_format, metadata,
                   delivered, delivered_at, read_at, created_at
              FROM inbox
             WHERE id = $1 AND env_id = $2"#,
@@ -486,67 +391,41 @@ pub async fn get_message(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let deliveries: Vec<serde_json::Value> = deliveries
+    let deliveries: Vec<DeliveryAttempt> = deliveries
         .iter()
-        .map(|d| {
-            let id: Uuid = d.get("id");
-            let channel: String = d.get("channel");
-            let status: String = d.get("status");
-            let gateway_message_id: Option<String> = d.get("gateway_message_id");
-            let retry_count: i32 = d.get("retry_count");
-            let error: Option<String> = d.get("error");
-            let delivered_at: Option<chrono::DateTime<chrono::Utc>> = d.get("delivered_at");
-            let created_at: chrono::DateTime<chrono::Utc> = d.get("created_at");
-            serde_json::json!({
-                "id": id,
-                "channel": channel,
-                "status": status,
-                "gateway_message_id": gateway_message_id,
-                "retry_count": retry_count,
-                "error": error,
-                "delivered_at": delivered_at,
-                "created_at": created_at,
-            })
+        .map(|d| DeliveryAttempt {
+            id: d.get("id"),
+            channel: d.get("channel"),
+            status: d.get("status"),
+            gateway_message_id: d.get("gateway_message_id"),
+            retry_count: d.get("retry_count"),
+            error: d.get("error"),
+            delivered_at: d.get("delivered_at"),
+            created_at: d.get("created_at"),
         })
         .collect();
 
-    let message = {
-        let id: Uuid = row.get("id");
-        let stream_family: String = row.get("stream_family");
-        let message_type: String = row.get("message_type");
-        let category: String = row.get("category");
-        let priority: String = row.get("priority");
-        let recipient_user_id: Option<Uuid> = row.get("recipient_user_id");
-        let recipient_email: Option<String> = row.get("recipient_email");
-        let recipient_phone: Option<String> = row.get("recipient_phone");
-        let subject: String = row.get("subject");
-        let body: String = row.get("body");
-        let body_format: String = row.get("body_format");
-        let metadata: serde_json::Value = row.get("metadata");
-        let delivered: bool = row.get("delivered");
-        let delivered_at: Option<chrono::DateTime<chrono::Utc>> = row.get("delivered_at");
-        let read_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("read_at").ok().flatten();
-        let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
-        serde_json::json!({
-            "id": id,
-            "stream_family": stream_family,
-            "message_type": message_type,
-            "category": category,
-            "priority": priority,
-            "recipient_user_id": recipient_user_id,
-            "recipient_email": recipient_email,
-            "recipient_phone": recipient_phone,
-            "subject": subject,
-            "body": body,
-            "body_format": body_format,
-            "metadata": metadata,
-            "delivered": delivered,
-            "delivered_at": delivered_at,
-            "read": read_at.is_some(),
-            "read_at": read_at,
-            "created_at": created_at,
-            "deliveries": deliveries,
-        })
+    let read_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("read_at").ok().flatten();
+    let message = MessageDetail {
+        id: row.get("id"),
+        stream_family: row.get("stream_family"),
+        message_type: row.get("message_type"),
+        category: row.get("category"),
+        priority: row.get("priority"),
+        recipient_user_id: row.get("recipient_user_id"),
+        recipient_email: row.get("recipient_email"),
+        recipient_phone: row.get("recipient_phone"),
+        recipient_device_token: row.get("recipient_device_token"),
+        subject: row.get("subject"),
+        body: row.get("body"),
+        body_format: row.get("body_format"),
+        metadata: row.get("metadata"),
+        delivered: row.get("delivered"),
+        delivered_at: row.get("delivered_at"),
+        read: read_at.is_some(),
+        read_at,
+        created_at: row.get("created_at"),
+        deliveries,
     };
     Ok(Json(message))
 }
@@ -578,7 +457,7 @@ pub async fn mark_message_read(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<MarkReadResponse>, (StatusCode, String)> {
     let a = auth::verify_cert_or_token(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require_policy(
         &state.policy,
@@ -678,7 +557,7 @@ pub async fn mark_message_read(
     conn.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("commit: {e}")))?;
-    Ok(Json(serde_json::json!({ "id": id, "read": true })))
+    Ok(Json(MarkReadResponse { id, read: true }))
 }
 
 /// `GET /v1/messages/{id}/content` - message content (subject + body only).
@@ -701,7 +580,7 @@ pub async fn get_message_content(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<MessageContent>, (StatusCode, String)> {
     let a = auth::verify_cert_or_token(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require_policy(
         &state.policy,
@@ -734,11 +613,11 @@ pub async fn get_message_content(
     let subject: String = row.get("subject");
     let body: String = row.get("body");
     let body_format: String = row.get("body_format");
-    Ok(Json(serde_json::json!({
-        "subject": subject,
-        "body": body,
-        "body_format": body_format,
-    })))
+    Ok(Json(MessageContent {
+        subject,
+        body,
+        body_format,
+    }))
 }
 
 // ── DLQ ────────────────────────────────────────────────────────────────
@@ -760,7 +639,7 @@ pub async fn get_message_content(
 pub async fn list_dlq(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, String)> {
+) -> Result<Json<Vec<DlqEntry>>, (StatusCode, String)> {
     let a = auth::verify_cert_or_token(&state.workload_registry, &state.config, &headers).await?;
     crate::policy::require_policy(
         &state.policy,
@@ -791,29 +670,18 @@ pub async fn list_dlq(
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let items: Vec<serde_json::Value> = rows
+    let items: Vec<DlqEntry> = rows
         .iter()
-        .map(|r| {
-            let id: Uuid = r.get("id");
-            let inbox_id: Uuid = r.get("inbox_id");
-            let channel: String = r.get("channel");
-            let error: String = r.get("error");
-            let retry_count: i32 = r.get("retry_count");
-            let subject: String = r.get("subject");
-            let message_type: String = r.get("message_type");
-            let stream_family: String = r.get("stream_family");
-            let created_at: chrono::DateTime<chrono::Utc> = r.get("created_at");
-            serde_json::json!({
-                "id": id,
-                "inbox_id": inbox_id,
-                "channel": channel,
-                "error": error,
-                "retry_count": retry_count,
-                "subject": subject,
-                "message_type": message_type,
-                "stream_family": stream_family,
-                "created_at": created_at,
-            })
+        .map(|r| DlqEntry {
+            id: r.get("id"),
+            inbox_id: r.get("inbox_id"),
+            channel: r.get("channel"),
+            error: r.get("error"),
+            retry_count: r.get("retry_count"),
+            subject: r.get("subject"),
+            message_type: r.get("message_type"),
+            stream_family: r.get("stream_family"),
+            created_at: r.get("created_at"),
         })
         .collect();
     Ok(Json(items))

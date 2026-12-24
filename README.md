@@ -73,6 +73,12 @@ sequenceDiagram
   carries user, category, resource refs, unread count).
 - **Delivery record** - per-message status transitions
   (`pending → delivered` with channel receipts).
+- **Service SDK (`sdk/`)** - a cargo workspace with `post-contracts` (the
+  send/list/detail/read/DLQ wire types the handlers serve and the client
+  sends) and `post-client` (`PostClient`, a certificate-presenting HTTP
+  client: `send`, `list_messages`, `get_message`, `get_content`,
+  `mark_read`, `list_dlq`, `replay_dlq`). Consumers pin the repo by git tag
+  `post-sdk-vX.Y.Z` through the `sentin8-post-sdk` facade.
 
 ## 5. Rationale, Trade-offs, and Alternatives
 

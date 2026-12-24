@@ -362,6 +362,67 @@ row names `base_url` explicitly.
 provider)` pair (`ProviderKind::parse`) and rejects an unsupported pair with
 422 - the adapter seam never silently stubs an unknown provider.
 
+## 4.2 Service SDK (mini-facade)
+
+The repo is one cargo workspace: the service binary + its SDK mini-facade
+(SDD §3.1). Consumers pin the repo by git tag `post-sdk-vX.Y.Z`
+(`sentin8-post-sdk`), never by path, and import through the facade:
+
+```
+sentin8-post/
+├── src/                      # the service (depend on sdk/facade for the wire types)
+└── sdk/
+    ├── crates/
+    │   ├── post-contracts/   # SendMessageRequest/Response, MessageSummary,
+    │   │                     # MessageDetail, DeliveryAttempt, MessageContent,
+    │   │                     # ListMessagesQuery, DlqEntry + scope constants
+    │   └── post-client/      # PostClient: certificate-presenting HTTP client
+    └── facade/               # sentin8-post-sdk (re-exports client + contracts)
+```
+
+**Single source for the wire types.** The service's handlers import the DTOs
+from `sentin8_post_sdk::contracts` (`pub use` in `handlers.rs`), so the served
+OpenAPI schemas and the client's types are the same Rust definitions - the
+producer payload and the endpoint cannot drift. `post-contracts` carries no
+I/O (serde + utoipa only).
+
+**Client surface** (`PostClient`):
+
+| Method | Endpoint | Gate |
+|---|---|---|
+| `send(env, &SendMessageRequest)` | `POST /v1/send` | `sentin8:post:write` |
+| `list_messages(env, &ListMessagesQuery)` | `GET /v1/messages` | `sentin8:post:read` |
+| `get_message(env, id)` | `GET /v1/messages/{id}` | `sentin8:post:read` |
+| `get_content(env, id)` | `GET /v1/messages/{id}/content` | `sentin8:post:read` |
+| `mark_read(env, id)` | `POST /v1/messages/{id}/read` | `sentin8:post:read` |
+| `list_dlq(env)` / `replay_dlq(env, id)` | `GET /v1/dlq` · `POST /v1/dlq/{id}/replay` | read / `post:write` |
+
+**Identity and tenancy.** `PostClient::with_workload_identity(base_url, ca,
+cert, key)` presents the caller's Acme client certificate on every call (the
+`post-*` workload identity - no bearer token); `new_dev_plain` is the
+loopback-only test constructor. Every method takes the target `env` and sends
+it as `x-sentin8-target-env-id` (the platform tenancy contract), so one
+client serves a cross-tenant outbox drain.
+
+**Send API addressability.** `SendMessageRequest` carries every recipient
+column the inbox stores - `recipient_user_id`, `recipient_email`,
+`recipient_phone`, `recipient_device_token` - so the SMS and device-token
+channels are reachable through the public send API (previously only
+`metadata.recipient_phone` worked, a producer-side workaround). The insert
+writes all four; the detail response surfaces them.
+
+**Release and consumption.** The SDK crates ship in this repo and are
+consumed by git tag `post-sdk-v1.0.0` (the `sdk-release` lane, CICD §2.2)
+with a `cargo` `[patch]` pointing at the sibling checkout for local
+iteration. A `[patch]` alone does NOT let a consumer compile before the tag
+exists: cargo resolves (fetches) the git source named by the dependency
+before it applies the patch, so the consumer pin must name a real tag.
+Consequently, the three platform pushers that hand-rolled the `/v1/send`
+payload (`sentin8-sys` `sys-post`, `sentin8-auth` `auth-post`, `sentin8-bff`
+`bff-post`) migrate to `PostClient::send` in the same change that cuts the
+first `post-sdk-v1.0.0` tag - until then they keep their inline payload and
+continue to send the same wire shape the contracts now type.
+
 ## 5. Cross-Cutting Concerns
 
 - **Authentication**: shared bearer verify; the Shield enforced

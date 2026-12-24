@@ -4312,6 +4312,7 @@ dependencies = [
  "hyper",
  "reqwest 0.12.28",
  "sentin8",
+ "sentin8-post-sdk",
  "sentin8-secrets-sdk",
  "serde",
  "serde_json",
@@ -4325,6 +4326,41 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "sentin8-post-client"
+version = "1.0.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "sentin8-middleware",
+ "sentin8-post-contracts",
+ "sentin8-tls",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "sentin8-post-contracts"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "sentin8-post-sdk"
+version = "1.0.0"
+dependencies = [
+ "sentin8-post-client",
+ "sentin8-post-contracts",
 ]
 
 [[package]]
