@@ -22,8 +22,10 @@ path = "src/lib.rs"
 
 [dependencies]
 # THE SDK pin (RS 2.3) - the only cross-repo dependency. It carries the
-# entire shared library workspace (core/identity/tls/bus/shield/shell +
-# every post-client/contracts SDK crate) behind the `sentin8` facade.
+# shared library workspace (core/identity/tls/bus/shield/shell) behind the
+# `sentin8` facade. Post has no service SDK mini-facade yet: consumers call
+# its HTTP API (POST /v1/send, GET /v1/messages) with a post-* workload
+# certificate, so there is no post-client/contracts crate to import.
 sentin8 = { git = "https://github.com/Sentin8/sentin8-sdk", tag = "sdk-v1.0.10" }
 
 axum = { version = "0.8", features = ["macros"] }
