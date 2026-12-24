@@ -7,7 +7,7 @@
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
     },
-    "version": "0.1.0"
+    "version": "1.0.0"
   },
   "paths": {
     "/v1/admin/attributes": {
@@ -1296,11 +1296,14 @@
           "required": true
         },
         "responses": {
-          "200": {
+          "201": {
             "description": "Gateway created"
           },
           "403": {
             "description": "Missing post:write scope"
+          },
+          "422": {
+            "description": "Unsupported provider for the channel"
           }
         },
         "security": [
@@ -1943,6 +1946,14 @@
             "type": "boolean",
             "description": "Whether enabled."
           },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Dispatch order within the channel (lower first; default 100). The\nfirst enabled row is primary, later rows are failover targets."
+          },
           "provider": {
             "type": "string",
             "description": "The provider."
@@ -2290,6 +2301,9 @@
           "message_type": {
             "type": "string",
             "description": "The message type."
+          },
+          "metadata": {
+            "description": "Producer metadata. ACTIONABLE notifications (the CIBA approval\nrequest) carry their decision data here - the customer app renders\nthe approve panel straight from the LIST, without opening the\ndetail first. Omitting it made the request appear in the inbox as\nan unread subject line the customer could not act on."
           },
           "priority": {
             "type": "string",
@@ -3243,6 +3257,14 @@
               "null"
             ],
             "description": "The category."
+          },
+          "env_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Target tenant, for a cross-tenant platform pusher only.\n\nIgnored unless the caller is a certificate-authenticated platform\nworkload with `sentin8:post:write`; a bearer caller always writes to\nits own env. See `resolve_message_env`."
           },
           "message_type": {
             "type": "string",
