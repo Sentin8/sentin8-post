@@ -272,6 +272,151 @@ fn signing_key(secret_key: &str, date_stamp: &str, region: &str, service: &str) 
     hmac_sha256(&k_service, "aws4_request")
 }
 
+// ── VoIP.ms (SMS / MMS) ──────────────────────────────────────────────────
+
+/// VoIP.ms REST endpoint - one URL for every method (`method` is a form
+/// field, post DESIGN.md §4.1 "VoIP.ms transport").
+const VOIPMS_REST_URL: &str = "https://voip.ms/api/v1/rest.php";
+/// The single-SMS ceiling of `sendSMS`; above it the adapter uses
+/// `sendMMS` (2048 characters, no media).
+const VOIPMS_SMS_MAX_CHARS: usize = 160;
+/// The `sendMMS` plain-text ceiling.
+const VOIPMS_MMS_MAX_CHARS: usize = 2048;
+
+/// The VoIP.ms operation for a body length: `sendSMS` up to 160 characters,
+/// `sendMMS` (text only) above it. A body past 2048 characters is refused
+/// before any request is spent on it.
+///
+/// Length is counted in Unicode scalar values (`chars().count()`), matching
+/// the provider's character ceiling.
+fn voipms_method_for(body: &str) -> Result<&'static str, ProviderError> {
+    let len = body.chars().count();
+    if len > VOIPMS_MMS_MAX_CHARS {
+        return Err(ProviderError::Permanent(format!(
+            "voip.ms: message is {len} characters (limit {VOIPMS_MMS_MAX_CHARS})"
+        )));
+    }
+    Ok(if len <= VOIPMS_SMS_MAX_CHARS {
+        "sendSMS"
+    } else {
+        "sendMMS"
+    })
+}
+
+/// Map a VoIP.ms JSON `status` value onto the failure taxonomy (post
+/// DESIGN.md §4.1 "VoIP.ms transport").
+///
+/// The REST API answers HTTP 200 for business failures, so the status code
+/// in the body is the only signal: `success` is `None`, rate/throttle and
+/// deferred-carrier outcomes are retryable, account/configuration problems
+/// are credential errors the operator fixes, and anything else is permanent.
+fn voipms_error(status: &str, detail: &str) -> Option<ProviderError> {
+    match status {
+        "success" => None,
+        "api_limit_exceeded" | "method_maintenance" | "sms_wait_message" | "sms_failed"
+        | "limit_reached" => Some(ProviderError::Retryable(format!(
+            "voip.ms {status}: {detail}"
+        ))),
+        "invalid_credentials" | "ip_not_enabled" | "api_not_enabled" | "missing_credentials" => {
+            Some(ProviderError::Credential(format!(
+                "voip.ms {status}: {detail}"
+            )))
+        }
+        other => Some(ProviderError::Permanent(format!(
+            "voip.ms {other}: {detail}"
+        ))),
+    }
+}
+
+/// Parse one voip.ms response body into a receipt or a typed failure.
+///
+/// Pure (no I/O) so the status-code taxonomy is unit-tested directly: the
+/// success body carries the message id in `sms` (`sendSMS`) or `mms`
+/// (`sendMMS`).
+fn voipms_response(body: &str) -> Result<ProviderReceipt, ProviderError> {
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| ProviderError::Retryable(format!("voip.ms response decode: {e}")))?;
+    let status = parsed
+        .get("status")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ProviderError::Retryable("voip.ms response has no status".into()))?;
+    if let Some(err) = voipms_error(status, body) {
+        return Err(err);
+    }
+    let message_id = ["sms", "mms"]
+        .iter()
+        .find_map(|k| parsed.get(*k))
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+    Ok(ProviderReceipt {
+        provider_message_id: message_id,
+    })
+}
+
+/// Send one SMS (or text-only MMS for a long body) through VoIP.ms.
+///
+/// Config: `api_username` (identifier, non-secret), `did` (the SMS-enabled
+/// sender DID; `from_number` is accepted as an alias), `api_password_ref`
+/// (secret reference). The credentials travel in the form body, never the
+/// URL, and `content_type=json` selects the JSON response shape. The DID's
+/// `dialmode` (NANPA / E164) is a `setSMS` setting configured in the portal
+/// once, not a per-send parameter, so it is not sent here.
+pub async fn voipms_send(
+    env_id: uuid::Uuid,
+    config: &serde_json::Value,
+    msg: &OutboundMessage,
+) -> Result<ProviderReceipt, ProviderError> {
+    let api_username = config
+        .get("api_username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProviderError::Permanent("voip.ms gateway is missing api_username".into()))?
+        .to_string();
+    let did = config
+        .get("did")
+        .or_else(|| config.get("from_number"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProviderError::Permanent("voip.ms gateway is missing did".into()))?
+        .to_string();
+    let api_password = resolve_ref(env_id, config, "api_password_ref", "post-gateways").await?;
+    let to = msg
+        .recipient_phone
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| ProviderError::Permanent("sms: inbox row has no recipient_phone".into()))?;
+    let method = voipms_method_for(&msg.body)?;
+
+    let form: Vec<(&str, String)> = vec![
+        ("api_username", api_username),
+        ("api_password", api_password),
+        ("content_type", "json".to_string()),
+        ("method", method.to_string()),
+        ("did", did),
+        ("dst", to.to_string()),
+        ("message", msg.body.clone()),
+    ];
+
+    let client = http_client(20).map_err(ProviderError::Retryable)?;
+    let resp = client
+        .post(VOIPMS_REST_URL)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| ProviderError::Retryable(format!("voip.ms transport: {e}")))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if let Some(err) = classify_status(status, &text) {
+        return Err(err);
+    }
+    voipms_response(&text)
+}
+
 // ── Email8 transactional send ────────────────────────────────────────────
 
 /// Send one email through Email8:Mta (`POST /v1/send`, email8-mta DESIGN
@@ -530,6 +675,101 @@ mod tests {
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKID/"));
         assert!(auth.contains("/us-east-1/sns/aws4_request"));
         assert!(auth.contains("SignedHeaders=content-type;host;x-amz-date"));
+    }
+
+    #[test]
+    fn voipms_method_follows_the_character_ceiling() {
+        assert_eq!(voipms_method_for("hi").unwrap(), "sendSMS");
+        let at_limit = "a".repeat(160);
+        assert_eq!(voipms_method_for(&at_limit).unwrap(), "sendSMS");
+        let over = "a".repeat(161);
+        assert_eq!(voipms_method_for(&over).unwrap(), "sendMMS");
+        // Length is counted in characters, not bytes: a multi-byte body of
+        // 160 characters still fits one SMS.
+        let multibyte = "\u{e9}".repeat(160);
+        assert_eq!(multibyte.len(), 320);
+        assert_eq!(voipms_method_for(&multibyte).unwrap(), "sendSMS");
+        let too_long = "a".repeat(2049);
+        assert!(matches!(
+            voipms_method_for(&too_long),
+            Err(ProviderError::Permanent(_))
+        ));
+    }
+
+    #[test]
+    fn voipms_status_maps_onto_the_failure_taxonomy() {
+        assert!(voipms_error("success", "").is_none());
+        for code in [
+            "api_limit_exceeded",
+            "method_maintenance",
+            "sms_wait_message",
+            "sms_failed",
+            "limit_reached",
+        ] {
+            assert!(
+                matches!(voipms_error(code, ""), Some(ProviderError::Retryable(_))),
+                "{code} must be retryable"
+            );
+        }
+        for code in [
+            "invalid_credentials",
+            "ip_not_enabled",
+            "api_not_enabled",
+            "missing_credentials",
+        ] {
+            assert!(
+                matches!(voipms_error(code, ""), Some(ProviderError::Credential(_))),
+                "{code} must be a credential error"
+            );
+        }
+        for code in [
+            "invalid_did",
+            "missing_did",
+            "invalid_dst",
+            "invalid_contact",
+            "invalid_from_number",
+            "invalid_to_number",
+            "message_empty",
+            "sms_toolong",
+            "sms_apply_regulations",
+            "missing_method",
+            "invalid_method",
+        ] {
+            assert!(
+                matches!(voipms_error(code, ""), Some(ProviderError::Permanent(_))),
+                "{code} must be permanent"
+            );
+        }
+        // An unknown code defaults to permanent - the provider said no.
+        assert!(matches!(
+            voipms_error("something_new", ""),
+            Some(ProviderError::Permanent(_))
+        ));
+    }
+
+    #[test]
+    fn voipms_response_reads_the_message_id_from_sms_or_mms() {
+        let sms = voipms_response(r#"{"status":"success","sms":"23434"}"#).unwrap();
+        assert_eq!(sms.provider_message_id.as_deref(), Some("23434"));
+        // The live API returns the id as a JSON string; a numeric id (as
+        // some wrappers document) parses to the same receipt.
+        let numeric = voipms_response(r#"{"status":"success","sms":23434}"#).unwrap();
+        assert_eq!(numeric.provider_message_id.as_deref(), Some("23434"));
+        let mms = voipms_response(r#"{"status":"success","mms":"77"}"#).unwrap();
+        assert_eq!(mms.provider_message_id.as_deref(), Some("77"));
+        let denied = voipms_response(r#"{"status":"invalid_dst"}"#).unwrap_err();
+        assert!(matches!(denied, ProviderError::Permanent(_)));
+        let throttled = voipms_response(r#"{"status":"api_limit_exceeded"}"#).unwrap_err();
+        assert!(matches!(throttled, ProviderError::Retryable(_)));
+        // A non-JSON body (an upstream HTML error page) is retryable.
+        assert!(matches!(
+            voipms_response("<html>oops</html>"),
+            Err(ProviderError::Retryable(_))
+        ));
+        assert!(matches!(
+            voipms_response(r#"{"no_status":"x"}"#),
+            Err(ProviderError::Retryable(_))
+        ));
     }
 
     #[test]

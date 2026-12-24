@@ -47,7 +47,7 @@ sequenceDiagram
     PO->>PO: 1. View-channel delivery (instant)
     PO->>C: 2. notification.received → Bus event
     PO->>C: ws push to user's app
-    PO->>G: 3. external channels (email8 / twilio / sns / sentin8:push)
+    PO->>G: 3. external channels (email8 / twilio / sns / voip.ms / sentin8:push)
     PO->>IN: 4. mark delivered
 ```
 
@@ -107,7 +107,7 @@ sequenceDiagram
   a configured provider, selected per environment with priority ordering
   (first enabled row is primary, later rows are failover): email via
   `email8` (`POST {email8-mta}/v1/send`, M2M workload certificate) or
-  `smtp_relay`; SMS via `twilio` or `sns` (AWS SigV4); push / web_push
+  `smtp_relay`; SMS via `twilio`, `sns` (AWS SigV4), or `voip.ms`; push / web_push
   via `sentin8:push`. A retryable failure fails over to the next route
   and follows the backoff curve; a permanent failure lands in the DLQ
   directly. The rendered subject/body (templates) flow to the adapter;

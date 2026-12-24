@@ -15,6 +15,7 @@
 //! | `email` | `smtp_relay` | `POST {config.gateway_url}` | `secret_ref` |
 //! | `sms` | `twilio` | `POST .../Messages.json` (Basic auth) | `auth_token_ref` |
 //! | `sms` | `sns` | AWS SigV4 `Publish` | `secret_key_ref` |
+//! | `sms` | `voip.ms` | `POST voip.ms/api/v1/rest.php` (form) | `api_password_ref` |
 //! | `push`, `web_push` | `sentin8:push` | `POST {push}/v1/deliver` (M2M workload cert) | workload cert, no secret |
 //!
 //! # Failure typing
@@ -115,6 +116,9 @@ pub enum ProviderKind {
     Twilio,
     /// SMS through Amazon SNS (SigV4 `Publish`).
     Sns,
+    /// SMS through VoIP.ms (`POST /api/v1/rest.php`, `method=sendSMS` or
+    /// `sendMMS` for a body above the 160-character single-SMS ceiling).
+    VoipMs,
     /// Device push through Sentin8:Push (`POST /v1/deliver`).
     Sentin8Push,
 }
@@ -128,12 +132,13 @@ impl ProviderKind {
             ("email", "smtp_relay") => Ok(Self::SmtpRelay),
             ("sms", "twilio") => Ok(Self::Twilio),
             ("sms", "sns") => Ok(Self::Sns),
+            ("sms", "voip.ms") => Ok(Self::VoipMs),
             ("push" | "web_push", "sentin8:push") => Ok(Self::Sentin8Push),
             ("email", other) => Err(format!(
                 "unsupported email provider {other:?} (expected email8 or smtp_relay)"
             )),
             ("sms", other) => Err(format!(
-                "unsupported sms provider {other:?} (expected twilio or sns)"
+                "unsupported sms provider {other:?} (expected twilio, sns or voip.ms)"
             )),
             ("push" | "web_push", other) => Err(format!(
                 "unsupported push provider {other:?} (expected sentin8:push)"
@@ -149,6 +154,7 @@ impl ProviderKind {
             Self::SmtpRelay => "smtp_relay",
             Self::Twilio => "twilio",
             Self::Sns => "sns",
+            Self::VoipMs => "voip.ms",
             Self::Sentin8Push => "sentin8:push",
         }
     }
@@ -157,7 +163,7 @@ impl ProviderKind {
     pub fn for_channel(channel: &str) -> &'static [&'static str] {
         match channel {
             "email" => &["email8", "smtp_relay"],
-            "sms" => &["twilio", "sns"],
+            "sms" => &["twilio", "sns", "voip.ms"],
             "push" | "web_push" => &["sentin8:push"],
             _ => &[],
         }
@@ -210,6 +216,10 @@ mod tests {
         assert_eq!(
             ProviderKind::parse("sms", "sns").unwrap(),
             ProviderKind::Sns
+        );
+        assert_eq!(
+            ProviderKind::parse("sms", "voip.ms").unwrap(),
+            ProviderKind::VoipMs
         );
         assert_eq!(
             ProviderKind::parse("push", "sentin8:push").unwrap(),

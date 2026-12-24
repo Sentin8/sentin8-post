@@ -166,8 +166,9 @@ const M2M_GRANTS: &[sentin8::registration::M2mGrant] = &[
     },
     // Per-env gateway credentials resolve through Sentin8:Secrets with the
     // tenant selector (secrets DESIGN §5): the tenant-scoped resolve of an
-    // env's Twilio/SNS credential needs the read scope on the calling
-    // workload (post DESIGN §5).
+    // env's provider credential (Twilio auth token, SNS secret key,
+    // VoIP.ms API password) needs the read scope on the calling workload
+    // (post DESIGN §5).
     sentin8::registration::M2mGrant {
         workload: "post-gateways",
         scopes: &["sentin8:secrets:secret:read"],

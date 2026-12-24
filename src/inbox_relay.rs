@@ -869,6 +869,9 @@ async fn dispatch_to_provider(
         crate::providers::ProviderKind::Sns => {
             crate::providers_http::sns_send(env_id, &gateway.config, message).await
         }
+        crate::providers::ProviderKind::VoipMs => {
+            crate::providers_http::voipms_send(env_id, &gateway.config, message).await
+        }
         crate::providers::ProviderKind::Sentin8Push => {
             crate::providers_http::push_send(pool, env_id, message).await
         }

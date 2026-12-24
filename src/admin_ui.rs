@@ -183,7 +183,7 @@ pub async fn get_admin_ui(
                         field_type: FormFieldType::Text,
                         required: true,
                         placeholder: Some(
-                            "email8 | smtp_relay | twilio | sns | sentin8:push".into(),
+                            "email8 | smtp_relay | twilio | sns | voip.ms | sentin8:push".into(),
                         ),
                         default_value: None,
                         options: None,
@@ -208,6 +208,7 @@ pub async fn get_admin_ui(
                             "Provider config as JSON. Credentials are REFERENCES only: \
                              twilio {account_sid, from_number, auth_token_ref}; \
                              sns {region, access_key_id, secret_key_ref}; \
+                             voip.ms {api_username, did, api_password_ref}; \
                              email8 {from, from_name}; smtp_relay {gateway_url, secret_ref}."
                                 .into(),
                         ),

@@ -34,7 +34,7 @@ graph TD
         API["/v1/send · /v1/messages · /v1/dlq · /v1/gateways"]
         REL["inbox_relay<br/>LISTEN post_inbox_changed · batch 50 · 5s poll"]
         VIEW["view channel (always)"]
-        GW["provider adapters (email8/smtp_relay/twilio/sns/push)"]
+        GW["provider adapters (email8/smtp_relay/twilio/sns/voip.ms/push)"]
         SEC["secret_ref resolution"]
         I[("post.inbox")]
         DL[("post.deliveries")]
@@ -116,7 +116,7 @@ sequenceDiagram
     participant R as inbox_relay
     participant D as post.deliveries
     participant B as BusClient
-    participant G as Provider adapter (email8 / twilio / sns / push)
+    participant G as Provider adapter (email8 / twilio / sns / voip.ms / push)
 
     P->>I: INSERT (same tx as domain change)<br/>stream_family = token sub
     Note over I: AFTER INSERT → pg_notify post_inbox_changed
@@ -312,6 +312,7 @@ provider` seam (`src/providers.rs`, `src/providers_http.rs`).
 | `email` | `smtp_relay` | `POST {config.gateway_url}` | `secret_ref` (optional) |
 | `sms` | `twilio` | `POST /2010-04-01/Accounts/{sid}/Messages.json` (Basic auth) | `auth_token_ref` |
 | `sms` | `sns` | AWS SigV4 `Publish` (`PhoneNumber`) | `secret_key_ref` (optional `session_token_ref`) |
+| `sms` | `voip.ms` | `POST https://voip.ms/api/v1/rest.php` (`method=sendSMS` / `sendMMS`, form body) | `api_password_ref` |
 | `push`, `web_push` | `sentin8:push` | `POST {push}/v1/deliver` (M2M `post-push` workload cert) | none - certificate |
 
 ```mermaid
@@ -324,8 +325,9 @@ flowchart TD
     GE -->|"provider=smtp_relay"| SR["POST config.gateway_url"]
     GS -->|"provider=twilio"| TW["Twilio Messages API<br/>auth_token_ref"]
     GS -->|"provider=sns"| SNS["SNS Publish (SigV4)<br/>secret_key_ref"]
+    GS -->|"provider=voip.ms"| VM["VoIP.ms REST sendSMS / sendMMS<br/>api_password_ref"]
     GP -->|"provider=sentin8:push"| PU["POST /v1/deliver<br/>M2M post-push cert"]
-    E8 & SR & TW & SNS & PU --> R{"ProviderError"}
+    E8 & SR & TW & SNS & VM & PU --> R{"ProviderError"}
     R -->|"Retryable (429 / 5xx / transport)"| F{"more routes?"}
     F -->|yes| NEXT["next route (failover)"]
     F -->|no| CURVE["backoff curve -> retry"]
@@ -361,6 +363,39 @@ row names `base_url` explicitly.
 **Write-time validation.** `POST /v1/gateways` validates the `(channel,
 provider)` pair (`ProviderKind::parse`) and rejects an unsupported pair with
 422 - the adapter seam never silently stubs an unknown provider.
+
+**VoIP.ms transport.** VoIP.ms is one endpoint (`POST
+https://voip.ms/api/v1/rest.php`) whose operation is the `method` form field;
+every request carries `api_username` and `api_password` and the adapter
+sends `content_type=json` so the answer is JSON. Config:
+`api_username` (identifier, non-secret), `did` (the sender DID; `from_number`
+is accepted as an alias), `api_password_ref` (secret reference). The
+DID's SMS dialing mode (NANPA 10-digit or E164) is a `setSMS` setting
+configured in the portal, not a per-send parameter. The destination is
+`msg.recipient_phone`. Because the API answers
+200 for business errors, the failure taxonomy comes from the JSON `status`
+code, not the HTTP status:
+
+- `success` -> receipt with the `sms` / `mms` message id.
+- `api_limit_exceeded`, `method_maintenance`, `sms_wait_message`,
+  `sms_failed` -> `Retryable` (per-minute API cap, maintenance window,
+  DID cooldown, deferred carrier failure).
+- `invalid_credentials`, `ip_not_enabled`, `api_not_enabled`,
+  `missing_credentials` -> `Credential` (the operator fixes the API password
+  or the server IP allowlist).
+- `invalid_did`, `missing_did`, `invalid_dst`, `invalid_contact`,
+  `invalid_from_number`, `invalid_to_number`, `message_empty`, `sms_toolong`,
+  `sms_apply_regulations`, `missing_method`, `invalid_method` -> `Permanent`.
+
+`sendSMS` accepts at most 160 characters and VoIP.ms answers `sms_toolong`
+above that rather than segmenting. The adapter therefore selects the method
+from the body length: a body of 160 characters or fewer (by Unicode scalar
+value) uses `sendSMS`; a longer body uses `sendMMS` (same `did` / `dst` /
+`message` fields, 2048-character ceiling, no media) so a long notification
+still delivers as one message and the inbox row is never rewritten or split.
+A body above 2048 characters is `Permanent` before the call is made (no
+request is spent on a payload the provider would reject). `limit_reached`
+(the default 100 API SMS per day) is `Retryable` - the daily quota resets.
 
 ## 4.2 Service SDK (mini-facade)
 
@@ -474,7 +509,7 @@ flowchart TD
   startup before entering the listen loop.
 - **External-channel failures** ride the adapter seam: every channel
   dispatches through its configured provider (`email8` / `smtp_relay` /
-  `twilio` / `sns` / `sentin8:push`, §4.1). A retryable failure follows
+  `twilio` / `sns` / `voip.ms` / `sentin8:push`, §4.1). A retryable failure follows
   the backoff curve (1s → 5s → 30s → 2m → 10m) and fails over to the next
   route when one is configured; a permanent failure lands the delivery in
   the DLQ immediately. `simulate_failure` in a gateway config turns every
