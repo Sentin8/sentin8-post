@@ -765,8 +765,48 @@ pub struct CreateGatewayRequest {
     pub is_enabled: bool,
     /// Dispatch order within the channel (lower first; default 100). The
     /// first enabled row is primary, later rows are failover targets.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_i32_lenient")]
     pub priority: Option<i32>,
+}
+
+/// Deserialize an optional i32 from a JSON number or a numeric string.
+///
+/// SDUI number/text fields submit their value as text (`"100"`), so a
+/// strict `Option<i32>` refuses the form submission with 422. An empty or
+/// absent value means "use the default"; a non-numeric string is a
+/// deserialization error (the caller supplied a bad value).
+fn deserialize_opt_i32_lenient<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Num {
+        I(i32),
+        F(f64),
+        S(String),
+    }
+
+    let Some(value) = Option::<Num>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    Ok(match value {
+        Num::I(i) => Some(i),
+        Num::F(f) => Some(f as i32),
+        Num::S(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(
+                    t.parse::<i32>()
+                        .map_err(|_| D::Error::custom(format!("invalid integer: {s:?}")))?,
+                )
+            }
+        }
+    })
 }
 
 /// `GET /v1/gateways` - list gateway configs.

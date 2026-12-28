@@ -364,7 +364,9 @@ row names `base_url` explicitly.
 
 **Write-time validation.** `POST /v1/gateways` validates the `(channel,
 provider)` pair (`ProviderKind::parse`) and rejects an unsupported pair with
-422 - the adapter seam never silently stubs an unknown provider.
+422 - the adapter seam never silently stubs an unknown provider. The
+`priority` field accepts a JSON number or a numeric string because the SDUI
+form submits its text fields as strings; a non-numeric string is a 422.
 
 **VoIP.ms transport.** VoIP.ms is one endpoint (`POST
 https://voip.ms/api/v1/rest.php`) whose operation is the `method` form field;

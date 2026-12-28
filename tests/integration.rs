@@ -269,3 +269,49 @@ fn mark_read_receipt_envelope() {
     assert!(req.payload.get("unread_count").is_some());
     assert!(req.payload.get("notification_id").is_some());
 }
+
+// ── Gateway create wire contract (SDUI form submission) ────────────────
+
+/// Parse a gateway-create body the way the HTTP handler does (serde).
+fn parse(v: &serde_json::Value) -> serde_json::Result<sentin8_post_server::handlers::CreateGatewayRequest> {
+    serde_json::from_value::<sentin8_post_server::handlers::CreateGatewayRequest>(v.clone())
+}
+
+#[test]
+fn create_gateway_priority_accepts_number_and_numeric_string() {
+    // The SDUI form submits its text fields as strings, so the gateway
+    // priority must deserialize from both a JSON number and a numeric
+    // string - a strict `Option<i32>` refused the form with 422.
+    let numeric = json!({
+        "scope": "env", "channel": "email", "provider": "smtp_relay",
+        "config": {}, "is_enabled": true, "priority": 250
+    });
+    let typed = parse(&numeric)
+        .expect("numeric priority parses");
+    assert_eq!(typed.priority, Some(250));
+
+    let text = json!({
+        "scope": "env", "channel": "email", "provider": "smtp_relay",
+        "config": {}, "is_enabled": true, "priority": "100"
+    });
+    let from_text = parse(&text)
+        .expect("numeric string priority parses");
+    assert_eq!(from_text.priority, Some(100));
+
+    let absent = json!({
+        "scope": "env", "channel": "email", "provider": "smtp_relay",
+        "config": {}, "is_enabled": true
+    });
+    let defaulted = parse(&absent)
+        .expect("absent priority parses");
+    assert_eq!(defaulted.priority, None);
+
+    let bad = json!({
+        "scope": "env", "channel": "email", "provider": "smtp_relay",
+        "config": {}, "is_enabled": true, "priority": "high"
+    });
+    assert!(
+        parse(&bad).is_err(),
+        "a non-numeric priority is rejected"
+    );
+}
