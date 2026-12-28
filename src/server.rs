@@ -58,8 +58,7 @@ pub async fn build_state(
     // START (fail-closed at boot, design ). The hot-reload task consumes
     // the `policy` stream as a direct consumer - with its OWN
     // M2M workload (`sentin8:post-policy`, bus:consume). The producer client
-    // below carries only bus:produce; reusing it made every consume 403
-    // (COLD-START-1).
+    // below carries only bus:produce; reusing it made every consume 403.
     // ── Sentin8:Policy (- shell-owned boot): the shell's
     // boot step 8 already booted the engine (load via the post-policy DCR
     // consumer, shared step-5 deps, hot-reload, stat emitter). Post only

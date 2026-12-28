@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Sentin8:Post
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sentin8:Policy pilot integration tests (Phase 28, POLICY-POST-5).
+//! Sentin8:Policy pilot integration tests (Phase 28).
 //!
 //! Per design/sentin8-policy-technical-design.md §6, proves the post wiring:
 //! engine boot-load refuses invalid policy; role-gated and scope-based seeds
@@ -64,7 +64,7 @@ fn ctx(env: Uuid, token_tp: &str, scope_list: &[&str]) -> RequestCtx {
 const MIRROR: &str =
     "permit(principal, action, resource) when { principal.scopes.contains(\"sentin8:post:read\") };\npermit(principal, action, resource) when { principal.scopes.contains(\"sentin8:post:write\") };";
 
-/// POLICY-POST-5 (a): with the seeded role-mirror set ENFORCED, a caller
+/// (a): with the seeded role-mirror set ENFORCED, a caller
 /// holding the live-resolved role passes step 5; a caller without it is
 /// denied (Shield IS the decision - no scope check ran at all).
 #[test]
@@ -95,7 +95,7 @@ fn enforced_scope_mirror_denies_caller_without_scope() {
     );
 }
 
-/// POLICY-POST-5 (b): seeded set is SHADOW (the default mode from enroll) -
+/// (b): seeded set is SHADOW (the default mode from enroll) -
 /// a would-deny NEVER blocks; the request proceeds and the shadow signal is
 /// reported for Stat emission (safe-enablement contract §4.1).
 #[test]
@@ -122,7 +122,7 @@ fn shadow_seed_never_blocks_but_signals() {
     );
 }
 
-/// POLICY-POST-5 (b): forbid beats permit (Shield semantics) - a tenant-authored
+/// (b): forbid beats permit (Shield semantics) - a tenant-authored
 /// forbid on an M2M token type rejects even with the scope held.
 #[test]
 fn forbid_beats_permit() {
@@ -155,7 +155,7 @@ fn forbid_beats_permit() {
     assert!(out.is_allow());
 }
 
-/// POLICY-POST-5 (c): M2M parity - token type never bypasses or special-cases
+/// (c): M2M parity - token type never bypasses or special-cases
 /// policy; m2m callers are evaluated like any other principal.
 #[test]
 fn m2m_parity() {
@@ -188,7 +188,7 @@ fn m2m_parity() {
     );
 }
 
-/// POLICY-POST-5 (d): tenant-authored set lifecycle - upsert → reload →
+/// (d): tenant-authored set lifecycle - upsert → reload →
 /// enforce; then disable → removed from cache (the event→hot-reload path's
 /// in-memory half; the Bus plumbing is covered by the reloader task).
 #[test]
@@ -240,7 +240,7 @@ fn tenant_set_upsert_then_disable_lifecycle() {
     assert!(out.is_allow(), "disabled tenant set must stop enforcing");
 }
 
-/// POLICY-POST-5 (e): invalid tenant policy text fails the upsert and the
+/// (e): invalid tenant policy text fails the upsert and the
 /// PREVIOUS cache remains active (fail-closed, atomic swap §3.3).
 #[test]
 fn invalid_tenant_policy_fails_but_keeps_previous() {

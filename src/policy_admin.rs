@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Sentin8:Post
 // SPDX-License-Identifier: Apache-2.0
 
-//! Policy-set admin API (design / POLICY-POST-3).
+//! Policy-set admin API (design).
 //!
 //! Every adopting service serves the same uniform surface; these are post's.
 //! Write-time validation: Shield parse + schema-linked validation rejects

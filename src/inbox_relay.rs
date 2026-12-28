@@ -311,7 +311,7 @@ async fn drain(
 
         // 3. Attempt the external channels (stub providers - post DESIGN
         // §10; the real adapters replace the stubs in place later).
-        // Preference filter (POST-5): a recipient who muted this category
+        // Preference filter a recipient who muted this category
         // (or is inside their quiet-hours window) skips the external
         // channels - the View channel (in-app, step 1) always delivered,
         // so the record of truth is never lost (post DESIGN §10).
@@ -414,7 +414,7 @@ async fn finalize_inbox(
     Ok(())
 }
 
-/// A recipient's resolved delivery preferences (POST-5).
+/// A recipient's resolved delivery preferences.
 struct UserPreferences {
     /// Categories the recipient muted - external channels skip them.
     muted: Vec<String>,
@@ -424,7 +424,7 @@ struct UserPreferences {
     quiet_now: bool,
 }
 
-/// Read one recipient's delivery preferences (POST-5). `None` = no
+/// Read one recipient's delivery preferences. `None` = no
 /// preference row (everything delivers). The read runs under the env's
 /// tenant context (FORCE RLS); a DB error degrades to `None` - a
 /// preferences outage must never drop notifications.
@@ -466,7 +466,7 @@ async fn user_delivery_preferences(
     Some(UserPreferences { muted, quiet_now })
 }
 
-/// Render a message from `post.templates` (POST-7). Consulted when the
+/// Render a message from `post.templates`. Consulted when the
 /// inbox row carries `metadata.template_key`; `metadata.locale` selects
 /// the locale row with an `'en'` fallback. `{{var}}` substitution draws
 /// from `metadata.template_vars` plus the resolved branding
@@ -683,7 +683,7 @@ async fn attempt_external_delivery(
         return Ok(());
     }
 
-    // Template rendering (POST-7): when the inbox row carries
+    // Template rendering when the inbox row carries
     // `metadata.template_key` (and optionally `metadata.locale`), the
     // subject/body are rendered from `post.templates` with `{{var}}`
     // substitution - branding (`primary_color`, `logo_url`) resolves from

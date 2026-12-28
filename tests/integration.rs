@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Sentin8:Post
 // SPDX-License-Identifier: Apache-2.0
 
-// Post inbox-first relay tests - testing-strategy §3 (TEST-1 in
+// Post inbox-first relay tests - testing-strategy §3 (in
 // services/post/BACKLOG.md).
 //
 // The relay loop (`inbox_relay.rs`) is DB-bound; the pure seams are its

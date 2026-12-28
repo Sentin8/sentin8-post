@@ -3,7 +3,7 @@
 -- SPDX-FileCopyrightText: Copyright Contributors to the Sentin8:Post
 -- SPDX-License-Identifier: Apache-2.0
 
--- ── post.notification_preferences (POST-5) ────────────────────────────
+-- ── post.notification_preferences ────────────────────────────
 -- Per-user delivery preferences: muted categories and quiet hours. The
 -- fan-out filter consults this table in the relay before external
 -- channels attempt; the View channel (in-app) always delivers so the
@@ -28,7 +28,7 @@ CREATE POLICY post_prefs_dml ON post.notification_preferences
     WITH CHECK (sentin8_context_initialized() AND env_id = sentin8_current_env_id());
 GRANT SELECT, INSERT, UPDATE, DELETE ON post.notification_preferences TO sentin8_post_service;
 
--- ── post.templates (POST-7) ───────────────────────────────────────────
+-- ── post.templates ───────────────────────────────────────────
 -- Branded message templates: per (env, key, locale) rendered with
 -- `{{var}}` substitution. Branding (`primary_color`, `logo_url`) rides
 -- the render context resolved from `sys.branding` at delivery time -
