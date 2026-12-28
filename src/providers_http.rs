@@ -641,6 +641,12 @@ pub async fn push_send(
 }
 
 /// Build the mTLS client presenting a named workload certificate.
+///
+/// a delivery provider's `base_url` is tenant-configured, so this
+/// client rides the egress guard (https only, no redirects, interior
+/// addresses refused unless the operator admits them). The platform-plane
+/// fallback (`{service}.ops.sys.{domain}`) is a fleet hostname and stays
+/// reachable. The workload identity is unchanged.
 async fn workload_mtls_client(workload: &str) -> Result<reqwest::Client, String> {
     let cfg = sentin8::config::Sentin8Config::from_env();
     let cert = sentin8::auth::m2m::ensure_workload_certificate(
@@ -655,7 +661,7 @@ async fn workload_mtls_client(workload: &str) -> Result<reqwest::Client, String>
         &cert.cert_path,
         &cert.key_path,
     );
-    sentin8::middleware::mtls::build_mtls_client(&mtls)
+    sentin8::middleware::mtls::build_mtls_client_egress_guarded(&mtls)
         .map_err(|e| format!("{workload} mTLS client: {e}"))
 }
 

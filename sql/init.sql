@@ -149,22 +149,22 @@ ALTER TABLE post.deliveries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE post.deliveries FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS post_deliveries_select ON post.deliveries;
 CREATE POLICY post_deliveries_select ON post.deliveries FOR SELECT
-    USING (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+    USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 DROP POLICY IF EXISTS post_deliveries_insert ON post.deliveries;
 CREATE POLICY post_deliveries_insert ON post.deliveries FOR INSERT
-    WITH CHECK (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+    WITH CHECK (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 DROP POLICY IF EXISTS post_deliveries_update ON post.deliveries;
 CREATE POLICY post_deliveries_update ON post.deliveries FOR UPDATE
-    USING (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+    USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 
 ALTER TABLE post.dlq ENABLE ROW LEVEL SECURITY;
 ALTER TABLE post.dlq FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS post_dlq_select ON post.dlq;
 CREATE POLICY post_dlq_select ON post.dlq FOR SELECT
-    USING (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+    USING (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 DROP POLICY IF EXISTS post_dlq_insert ON post.dlq;
 CREATE POLICY post_dlq_insert ON post.dlq FOR INSERT
-    WITH CHECK (sentin8_context_initialized() AND (sentin8_bypass_rls() OR (env_id = sentin8_current_env_id())));
+    WITH CHECK (sentin8_context_initialized() AND (env_id = sentin8_current_env_id()));
 
 -- post.gateways: scope-based RLS - sys visible to org admins, org to org members, env to env members.
 ALTER TABLE post.gateways ENABLE ROW LEVEL SECURITY;
@@ -174,8 +174,8 @@ ALTER TABLE post.gateways FORCE ROW LEVEL SECURITY;
 -- the context to the same env it binds the row to). Platform-tier rows
 -- (sys/org) additionally require the platform-admin scope stamp on the
 -- mutating context - the RLS mirror of the handler's `sentin8:sys:admin`
--- 403 gate. The former `sentin8_bypass_rls()` branches are dead (§6.7 -
--- no role carries BYPASSRLS) and removed.
+-- 403 gate. No role carries BYPASSRLS; the policy is the only access
+-- path.
 DROP POLICY IF EXISTS post_gateways_select ON post.gateways;
 CREATE POLICY post_gateways_select ON post.gateways FOR SELECT
     USING (sentin8_context_initialized()
@@ -208,7 +208,7 @@ CREATE POLICY post_gateways_delete ON post.gateways FOR DELETE
 -- ids (no row content) so the relay can set per-env context and drain
 -- each row's read/write under it (post DESIGN §5).
 CREATE OR REPLACE FUNCTION post.post_undelivered_envs() RETURNS TABLE (env_id UUID)
-LANGUAGE plpgsql SECURITY DEFINER AS $fn$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = post, public, pg_temp AS $fn$
 BEGIN
     RETURN QUERY SELECT DISTINCT i.env_id FROM post.inbox i WHERE i.delivered = false;
 END;
@@ -216,7 +216,7 @@ $fn$;
 
 CREATE OR REPLACE FUNCTION post.post_due_retry_rows(p_limit INT)
     RETURNS TABLE (inbox_id UUID, env_id UUID, channel TEXT)
-LANGUAGE plpgsql SECURITY DEFINER AS $fn$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = post, public, pg_temp AS $fn$
 BEGIN
     RETURN QUERY
         SELECT d.inbox_id, d.env_id, d.channel
