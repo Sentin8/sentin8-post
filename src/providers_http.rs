@@ -480,6 +480,14 @@ pub async fn email8_send(
         }
     };
 
+    // `base_url` is tenant-supplied (the fleet default derives from the
+    // env domain): validate the target eagerly so a literal interior address
+    // is refused before the connector (hardening §3.22.7 - the guarded
+    // resolver is never consulted for a numeric host).
+    let target = format!("{base}/v1/send");
+    sentin8::middleware::outbound_fetch::validate_target(&target)
+        .map_err(|e| ProviderError::Permanent(format!("email8 target refused: {e}")))?;
+
     let client = workload_mtls_client("post-email8")
         .await
         .map_err(ProviderError::Credential)?;
