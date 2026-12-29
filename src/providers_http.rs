@@ -127,6 +127,13 @@ pub async fn sns_send(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProviderError::Permanent("sns gateway is missing region".into()))?
         .to_string();
+    // `region` is tenant-supplied and becomes part of the SNS hostname: it must
+    // be a plain AWS region label, never a host or path fragment.
+    if !valid_sns_region(&region) {
+        return Err(ProviderError::Permanent(format!(
+            "sns gateway region {region:?} is not a valid AWS region"
+        )));
+    }
     let access_key_id = config
         .get("access_key_id")
         .and_then(|v| v.as_str())
@@ -277,6 +284,18 @@ fn signing_key(secret_key: &str, date_stamp: &str, region: &str, service: &str) 
 /// VoIP.ms REST endpoint - one URL for every method (`method` is a form
 /// field, post DESIGN.md §4.1 "VoIP.ms transport").
 const VOIPMS_REST_URL: &str = "https://voip.ms/api/v1/rest.php";
+
+/// Whether a tenant-supplied AWS region is a plain region label (`us-east-1`).
+///
+/// The region becomes part of the SNS hostname, so a dot, slash, colon, space
+/// or upper-case character is refused (DESIGN.md §8 invariant 10).
+fn valid_sns_region(region: &str) -> bool {
+    !region.is_empty()
+        && region.len() <= 32
+        && region
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
 /// The single-SMS ceiling of `sendSMS`; above it the adapter uses
 /// `sendMMS` (2048 characters, no media).
 const VOIPMS_SMS_MAX_CHARS: usize = 160;
@@ -520,11 +539,16 @@ pub async fn smtp_relay_send(
         .ok_or_else(|| {
             ProviderError::Permanent("smtp_relay gateway is missing gateway_url".into())
         })?;
+    // `gateway_url` is tenant-supplied: validate the target before the client
+    // is built, so a non-https or malformed URL is a permanent refusal.
+    sentin8::middleware::outbound_fetch::validate_target(relay_url)
+        .map_err(|e| ProviderError::Permanent(format!("smtp_relay gateway_url refused: {e}")))?;
     let credential = match config.get("secret_ref").and_then(|v| v.as_str()) {
         Some(_) => Some(resolve_ref(env_id, config, "secret_ref", "post-gateways").await?),
         None => None,
     };
-    let client = http_client(20).map_err(ProviderError::Retryable)?;
+    // Tenant-supplied URL - ride the egress guard (DESIGN.md §8 invariant 10).
+    let client = guarded_provider_client(20).map_err(ProviderError::Retryable)?;
     let mut req = client.post(relay_url).json(&serde_json::json!({
         "to": to,
         "subject": msg.subject,
@@ -638,6 +662,28 @@ pub async fn push_send(
     Ok(ProviderReceipt {
         provider_message_id: None,
     })
+}
+
+/// An egress-guarded client without a client identity, for a provider target
+/// a tenant configures (`smtp_relay` `gateway_url`): https only, no
+/// redirects, interior addresses refused unless the operator admits them.
+///
+/// The platform PQ crypto provider is installed once per process, the same
+/// as [`http_client`](crate::providers::http_client) does.
+fn guarded_provider_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = sentin8::tls::crypto::sentin8_pq_provider().install_default();
+    });
+    sentin8::middleware::outbound_fetch::apply_egress_guard(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs)),
+    )
+    .and_then(|b| {
+        b.build()
+            .map_err(|e| sentin8::middleware::outbound_fetch::EgressError::Transport(e.to_string()))
+    })
+    .map_err(|e| format!("egress-guarded client build: {e}"))
 }
 
 /// Build the mTLS client presenting a named workload certificate.
@@ -845,5 +891,41 @@ mod tests {
             .map(|(_, v)| v.clone())
             .unwrap();
         assert!(auth.contains("x-amz-security-token"));
+    }
+
+    /// A tenant-supplied SNS region forms a hostname, so it must be a plain
+    /// region label - anything that could carry a host or path is refused.
+    #[test]
+    fn sns_region_rejects_host_or_path_injection() {
+        for region in ["us-east-1", "eu-west-2", "ap-southeast-1"] {
+            assert!(valid_sns_region(region), "{region} must be accepted");
+        }
+        for region in [
+            "us-east-1.evil.example",
+            "us-east-1/ev",
+            "us-east-1:8080",
+            "US-EAST-1",
+            "us east 1",
+            "",
+            &"a".repeat(33),
+        ] {
+            assert!(!valid_sns_region(region), "{region:?} must be rejected");
+        }
+    }
+
+    /// `gateway_url` is tenant-supplied: a non-https or hostless target is
+    /// refused before the guarded client is built.
+    #[test]
+    fn smtp_relay_gateway_url_is_validated_before_the_client() {
+        assert!(
+            sentin8::middleware::outbound_fetch::validate_target("https://relay.example/send")
+                .is_ok()
+        );
+        for url in ["http://relay.example/send", "https://", "not a url"] {
+            assert!(
+                sentin8::middleware::outbound_fetch::validate_target(url).is_err(),
+                "{url:?} must be refused"
+            );
+        }
     }
 }
