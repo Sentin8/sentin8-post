@@ -87,8 +87,9 @@ pub struct TestPolicySetBody {
 /// Resolve `target_env_id` (REQUIRED - Fix A). Admin policy
 /// endpoints accept an env the caller administers; a missing param is 400
 /// (no fallback to the caller's env - the breach vector).
-fn resolve_env(q: &TargetEnvQuery, _a: &auth::AuthContext) -> Result<Uuid, (StatusCode, String)> {
-    q.target_env_id
+fn resolve_env(q: &TargetEnvQuery, a: &auth::AuthContext) -> Result<Uuid, (StatusCode, String)> {
+    let env_id = q
+        .target_env_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| {
@@ -96,7 +97,12 @@ fn resolve_env(q: &TargetEnvQuery, _a: &auth::AuthContext) -> Result<Uuid, (Stat
                 StatusCode::BAD_REQUEST,
                 "missing target_env_id - auth is env-scoped".into(),
             )
-        })
+        })?;
+    // Cross-env authority (hardening §3.23.4): the shared rule - own env,
+    // platform admin, enrolled certificate workload, or a delegated token
+    // minted for the target env.
+    a.authorize_target_env(env_id)?;
+    Ok(env_id)
 }
 
 async fn set_ctx(
